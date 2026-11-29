@@ -131,6 +131,77 @@ class HistoricalIngressTests(unittest.TestCase):
                     self.assertRaises(control.ControlError):
                 ingress.merged_attempt(api, REPO, subject, failed)
 
+    def fixture_534(self):
+        api, subject, accepted, failed, gate, operation = self.fixture()
+        repo = "ltn-it/modulix-validation"
+        origin = {"id": 1269461997, "full_name": repo}
+        head = "a6353c76a2f8b46499af18a5eb48a9151aa7929d"
+        base = "e3c1042877bdce796e4b94dd98862e70402a94fa"
+        merge = "73a1032f942fea69f14deb9c5185d6120d7c3201"
+        merged = "2026-11-29T08:26:44Z"
+        subject.update(id=5548951640, number=534, merge_commit_sha=merge, merged_at=merged)
+        subject["base"].update(sha=base, ref="develop", repo=origin)
+        subject["head"].update(sha=head, repo=origin)
+        common = {"id": 46242006479, "head_sha": head, "workflow_id": 388059047,
+                  "workflow_url": f"https://api.github.com/repos/{repo}/actions/required_workflows/388059047"}
+        accepted.update(common, updated_at="2026-11-29T08:26:00Z", run_started_at="2026-11-29T08:18:56Z")
+        failed.update(common, updated_at="2026-11-29T08:26:47Z", run_started_at="2026-11-29T08:26:13Z")
+        gate.update(id=141282604500, run_id=failed["id"], head_sha=head, completed_at="2026-11-29T08:26:46Z")
+        copilot = {"id": 46242128043, "workflow_id": 314416134, "event": "dynamic",
+                   "path": "dynamic/agents/copilot-pull-request-reviewer", "run_attempt": 1, "head_sha": head,
+                   "status": "completed", "conclusion": "success", "repository": origin, "head_repository": origin,
+                   "actor": {"login": "Copilot", "id": 175728472, "type": "Bot"}, "pull_requests": []}
+        api.call.side_effect = [failed, copilot, accepted]
+        api.lifecycle[0].update(commit_id=merge, created_at=merged)
+        api.lifecycle[1].update(created_at=merged)
+        api.native_job_log.return_value = ("2026-11-29T08:26:45.4819244Z Protected control blocked: "
+                                           "ControlError: native-copilot-pr-association-unavailable")
+        operation["binding"] = control.binding(subject)
+        proof = {"route": "copilot", "binding": operation["binding"]}
+        return api, repo, subject, accepted, failed, copilot, operation, proof
+
+    def test_exact_534_locator_loss_preserves_the_prior_success_and_later_failure(self):
+        api, repo, subject, accepted, failed, _, operation, proof = self.fixture_534()
+        hash_record = control.digest
+        def pinned_digest(record):
+            if record is proof:
+                return "327503a684b1cffc5ac49c799d86df28debf8f613ce8c9a3725f142c09378483"
+            return hash_record(record)
+        with (patch.object(ingress, "operation_record", return_value=operation),
+              patch.object(ingress, "artifact_record", return_value=proof) as artifact,
+              patch.object(ingress, "digest", side_effect=pinned_digest)):
+            result, failed_attempts = ingress.merged_attempt(api, repo, subject, failed)
+        self.assertEqual(accepted, result)
+        self.assertEqual([{"attempt": 2, "job": 141282604500, "conclusion": "failure",
+                           "reason": "copilot-pr-association-unavailable-after-merge",
+                           "completed_at": "2026-11-29T08:26:46Z", "merge_event": 200, "closed_event": 201}],
+                         failed_attempts)
+        artifact.assert_called_once_with(api, repo, accepted, "control-proof-1", "control-proof.json")
+        self.assertTrue(all(not call.kwargs for call in api.call.call_args_list))
+
+    def test_534_locator_rule_rejects_wrong_subject_different_review_or_premerge_failure(self):
+        for change in ("pull", "attempt", "review", "association", "timestamp", "reason", "success-proof"):
+            api, repo, subject, _, failed, copilot, operation, proof = self.fixture_534()
+            if change == "pull":
+                subject["id"] += 1
+            elif change == "attempt":
+                failed["run_attempt"] = 3
+            elif change == "review":
+                copilot["actor"]["id"] += 1
+            elif change == "association":
+                copilot["pull_requests"] = [{"number": 535}]
+            elif change == "timestamp":
+                api.native_job_log.return_value = api.native_job_log.return_value.replace("45.481", "44.481")
+            elif change == "reason":
+                api.native_job_log.return_value = api.native_job_log.return_value.replace(
+                    "native-copilot-pr-association-unavailable", "native-copilot-pr-association-mismatch")
+            with (self.subTest(change=change), patch.object(ingress, "operation_record", return_value=operation),
+                  patch.object(ingress, "artifact_record", return_value=proof),
+                  self.assertRaisesRegex(control.ControlError,
+                                         "ingress-validation-534-original-proof" if change == "success-proof"
+                                         else "ingress-(not-closure-only|failure-step)")):
+                ingress.merged_attempt(api, repo, subject, failed)
+
     def test_open_unmerged_pending_or_single_failed_attempt_cannot_fall_back(self):
         for change in ({'state': 'open'}, {'merged': False}, {'merge_commit_sha': None}):
             api, pull, _, failed, _, _ = self.fixture()
