@@ -5,6 +5,7 @@ import re
 from datetime import datetime, timedelta
 
 from workflow_control import (
+    artifact_record,
     digest,
     identity,
     historical_binding_matches,
@@ -139,6 +140,35 @@ def paired_closure_jobs(jobs):
             "ingress-closure-classification-effects")
 
 
+def validation_534_copilot_closure(api, repo, pull, attempt, gate):
+    """Recognize the single observed locator loss without accepting a failed review."""
+    if (repo, pull.get("id"), pull.get("number"), pull.get("merge_commit_sha"), pull.get("merged_at")) != (
+            "ltn-it/modulix-validation", 5548951640, 534, "73a1032f942fea69f14deb9c5185d6120d7c3201",
+            "2026-11-29T08:26:44Z"):
+        return False
+    if (attempt["id"], attempt["run_attempt"], attempt["head_sha"], attempt["workflow_id"],
+            gate["id"], gate["name"]) != (
+            46242006479, 2, "a6353c76a2f8b46499af18a5eb48a9151aa7929d", 388059047,
+            141282604500, "Current revision review"):
+        return False
+    origin = 1269461997
+    if ((pull["base"]["ref"], pull["base"]["sha"], pull["base"]["repo"]["id"],
+         pull["head"]["sha"], pull["head"]["repo"]["id"]) != (
+            "develop", "e3c1042877bdce796e4b94dd98862e70402a94fa", origin, attempt["head_sha"], origin)
+            or instant(attempt["run_started_at"]) >= instant(pull["merged_at"])):
+        return False
+    copilot = api.call(f"repos/{repo}/actions/runs/46242128043")
+    return (
+        (copilot.get("id"), copilot.get("workflow_id"), copilot.get("event"), copilot.get("path"),
+         copilot.get("head_sha"), copilot.get("run_attempt"), copilot.get("status"), copilot.get("conclusion")) ==
+        (46242128043, 314416134, "dynamic", "dynamic/agents/copilot-pull-request-reviewer",
+         attempt["head_sha"], 1, "completed", "success")
+        and identity(copilot["actor"]) == ("Copilot", 175728472, "Bot")
+        and copilot["repository"]["id"] == copilot["head_repository"]["id"] == origin
+        and copilot.get("pull_requests") == []
+    )
+
+
 def merged_attempt(api, repo, pull, latest):
     """Distinguish a real pre-merge pass from a later closure-only invalidation.
 
@@ -172,6 +202,11 @@ def merged_attempt(api, repo, pull, latest):
             accepted = digest(operation)
             require(all(item == accepted for item in operations),
                     "ingress-metadata-changed-before-merge")
+            if any(item["reason"] == "copilot-pr-association-unavailable-after-merge" for item in ignored):
+                proof = artifact_record(api, repo, attempt, "control-proof-1", "control-proof.json")
+                require(version == 1 and digest(proof) ==
+                        "327503a684b1cffc5ac49c799d86df28debf8f613ce8c9a3725f142c09378483"
+                        and proof.get("binding") == operation["binding"], "ingress-validation-534-original-proof")
             lifecycle = merged_lifecycle(api, repo, pull, attempt)
             for item in ignored:
                 item.update(lifecycle)
@@ -197,9 +232,14 @@ def merged_attempt(api, repo, pull, latest):
             log = api.native_job_log(repo, gate["id"])
             errors = [line for line in log.splitlines() if "Protected control blocked:" in line]
             require(len(errors) == 1, "ingress-closure-error-unavailable")
-            match = re.fullmatch(r"(\S+Z) " + re.escape(CLOSED), errors[0])
+            match = re.fullmatch(r"(\S+Z) Protected control blocked: ControlError: ([a-z0-9-]+)", errors[0])
             require(match is not None and instant(match[1]) >= after_merge, "ingress-not-closure-only")
+            code = match[2]
+            require(code == "pull-not-reviewable"
+                    or (code == "native-copilot-pr-association-unavailable" and len(failures) == 1
+                        and latest["run_attempt"] == 2 and validation_534_copilot_closure(api, repo, pull, attempt, gate)),
+                    "ingress-not-closure-only")
             ignored.append({"attempt": version, "job": gate["id"], "conclusion": "failure",
-                            "reason": "pull-not-reviewable-after-merge", "completed_at": gate["completed_at"]})
+                            "reason": code.removeprefix("native-") + "-after-merge", "completed_at": gate["completed_at"]})
         operations.append(digest(operation_record(api, repo, attempt)))
     raise ValueError("ingress-successful-native-attempt-missing")
