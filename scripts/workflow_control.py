@@ -39,6 +39,7 @@ RELEASE = ("lightning-it-release-automation[bot]", 307565056, "Bot")
 SYNC = ("lightning-it-shared-assets-sync[bot]", 307342877, "Bot")
 RENOVATE = ("renovate[bot]", 29139614, "Bot")
 COPILOT = "copilot-pull-request-reviewer[bot]"
+COPILOT_WORKFLOW = "dynamic/agents/copilot-pull-request-reviewer"
 AUTHORIZED_OPERATORS = frozenset({
     ("litroc", 76040632, "User"),
     ("litdeg", 247824904, "User"),
@@ -497,13 +498,10 @@ def native_conversation_guard(api, repo, pull):
     return sorted({r["ruleset_id"] for r in guards})
 
 
-def associated_delivery(run, pull):
-    # A native service run created before this PR existed cannot reserve its
-    # review budget, even when branch deletion removed the old run's locator.
-    # Only strict native second-resolution UTC timestamps establish exclusion;
-    # missing, invalid or equal timestamps retain the existing fail-closed path.
+def strictly_predates_pull(run, pull):
+    """Return true only for an exact same-head run proven older than the PR."""
     times = [run.get("created_at"), pull.get("created_at")]
-    if (run.get("event") == "dynamic" and run.get("head_sha") == pull["head"]["sha"]
+    if (run.get("head_sha") == pull["head"]["sha"]
             and all(type(value) is str and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", value)
                     for value in times)):
         try:
@@ -511,15 +509,101 @@ def associated_delivery(run, pull):
         except ValueError:
             pass
         else:
-            if created < opened:
-                return False
-    require(type(run.get("pull_requests")) is list and run["pull_requests"], "native-copilot-pr-association-unavailable")
-    matches = [p for p in run["pull_requests"] if p.get("number") == pull["number"]]
+            return created < opened
+    return False
+
+
+def associated_delivery(run, pull):
+    # A native service run created before this PR existed cannot reserve its
+    # review budget, even when branch deletion removed the old run's locator.
+    # Only strict native second-resolution UTC timestamps establish exclusion;
+    # missing, invalid or equal timestamps retain the existing fail-closed path.
+    if run.get("event") == "dynamic" and strictly_predates_pull(run, pull):
+        return False
+    associations = native_pull_locators(run, "native-copilot-pr-association-malformed")
+    require(associations, "native-copilot-pr-association-unavailable")
+    matches = [locator for locator in associations if locator[0] == pull["number"]]
     require(len(matches) <= 1, "native-copilot-pr-association-ambiguous")
     if not matches:
         return False
-    return (matches[0].get("head", {}).get("sha") == pull["head"]["sha"]
-            and matches[0].get("base", {}).get("sha") == pull["base"]["sha"])
+    require(len(associations) == 1, "native-copilot-pr-association-ambiguous")
+    return matches[0][1:] == (pull["base"]["sha"], pull["head"]["sha"])
+
+
+def native_pull_locators(run, reason):
+    """Return strict PR locators without allowing malformed rows to disappear."""
+    values = run.get("pull_requests")
+    require(type(values) is list, reason)
+    locators = []
+    for value in values:
+        require(type(value) is dict and type(value.get("number")) is int
+                and value["number"] > 0 and type(value.get("base")) is dict
+                and type(value.get("head")) is dict
+                and type(value["base"].get("sha")) is str
+                and re.fullmatch(r"[0-9a-f]{40}", value["base"]["sha"])
+                and type(value["head"].get("sha")) is str
+                and re.fullmatch(r"[0-9a-f]{40}", value["head"]["sha"]), reason)
+        locators.append((value["number"], value["base"]["sha"], value["head"]["sha"]))
+    return locators
+
+
+def request_native_inventory(rows, pull, run_id):
+    """Validate every native row before excluding proven pre-PR empty rows."""
+    identifiers = [candidate.get("id") for candidate in rows]
+    require(all(type(identifier) is int and identifier > 0 for identifier in identifiers)
+            and len(set(identifiers)) == len(identifiers),
+            "request-native-inventory-duplicate")
+    associations = {candidate["id"]: native_pull_locators(
+        candidate, "request-native-association-malformed") for candidate in rows}
+    historical = {candidate["id"] for candidate in rows
+                  if candidate["id"] != run_id and not associations[candidate["id"]]
+                  and strictly_predates_pull(candidate, pull)}
+    return ([candidate for candidate in rows if candidate["id"] not in historical],
+            {identifier: locators for identifier, locators in associations.items()
+             if identifier not in historical})
+
+
+def copilot_deliveries(api, repo, pull):
+    """Read the native Copilot ledger through its actual workflow index.
+
+    GitHub's repository-wide ``actions/runs?head_sha=`` index can omit dynamic
+    agent runs even though the workflow-specific ledger contains them. Resolve
+    the one active native workflow first, then discard other heads before any
+    PR-association decision. Unknown records on the current head fail closed.
+    """
+    workflows = api.pages(f"repos/{repo}/actions/workflows", "workflows")
+    require(all(type(workflow) is dict for workflow in workflows),
+            "native-copilot-workflow-inventory")
+    matches = [workflow for workflow in workflows
+               if workflow.get("path") == COPILOT_WORKFLOW and workflow.get("state") == "active"]
+    require(len(matches) == 1, "native-copilot-workflow-missing-or-ambiguous")
+    workflow = matches[0]
+    identifier = workflow.get("id")
+    require(type(identifier) is int and identifier > 0
+            and workflow.get("url") == f"https://api.github.com/repos/{repo}/actions/workflows/{identifier}",
+            "native-copilot-workflow-identity")
+    runs = api.pages(f"repos/{repo}/actions/workflows/{identifier}/runs", "workflow_runs")
+    require(all(type(run) is dict for run in runs), "native-copilot-workflow-run-inventory")
+    head = sha(pull["head"]["sha"])
+    # Validate the workflow ledger's head keys before using them as a filter.
+    # A missing or malformed key must not hide an otherwise current delivery
+    # and thereby authorize another funded review request.
+    identifiers = []
+    for run in runs:
+        sha(run.get("head_sha"))
+        run_identifier = run.get("id")
+        require(type(run_identifier) is int and run_identifier > 0,
+                "native-copilot-workflow-run-identity")
+        identifiers.append(run_identifier)
+    require(len(set(identifiers)) == len(identifiers),
+            "native-copilot-workflow-run-duplicate")
+    candidates = [run for run in runs if run["head_sha"] == head]
+    require(all(type(run.get("id")) is int and run["id"] > 0
+                and type(run.get("workflow_id")) is int and run["workflow_id"] == identifier
+                and run.get("path") == COPILOT_WORKFLOW
+                and run.get("event") == "dynamic" for run in candidates),
+            "native-copilot-workflow-run-drift")
+    return [run for run in candidates if associated_delivery(run, pull)]
 
 
 # This exact source-owned admission requires independent native source selection.
@@ -947,9 +1031,7 @@ def copilot_review(api, repo, pull):
     if not current:
         return None
     require(not any(r.get("state") == "DISMISSED" for r in current), "copilot-review-not-accepted")
-    runs = api.pages(f"repos/{repo}/actions/runs?head_sha={pull['head']['sha']}", "workflow_runs")
-    deliveries = [r for r in runs if r.get("path") == "dynamic/agents/copilot-pull-request-reviewer"
-                  and associated_delivery(r, pull)]
+    deliveries = copilot_deliveries(api, repo, pull)
     eligible = []
     for review in current:
         # Native publication is asynchronous: observed run 38705673721 ended
@@ -1024,9 +1106,7 @@ def copilot_delivery_pending(api, repo, pull):
     requested = api.call(f"repos/{repo}/pulls/{pull['number']}/requested_reviewers")
     if any(user.get("id") == 175728472 for user in requested["users"]):
         return True
-    runs = api.pages(f"repos/{repo}/actions/runs?head_sha={pull['head']['sha']}", "workflow_runs")
-    deliveries = [run for run in runs if run.get("path") == "dynamic/agents/copilot-pull-request-reviewer"
-                  and associated_delivery(run, pull)]
+    deliveries = copilot_deliveries(api, repo, pull)
     require(not any(run.get("status") == "completed" and run.get("conclusion") != "success" for run in deliveries),
             "native-copilot-delivery-failed-no-automatic-retry")
     return bool(deliveries)
@@ -1054,6 +1134,36 @@ def request_slot_started(api, repo, run, *, attempt=None):
 def slot_consumed_before(api, repo, run, attempt):
     for previous in range(1, attempt):
         require(request_slot_started(api, repo, run, attempt=previous) is not True, "funded-effect-rerun-forbidden")
+
+
+def current_native_owner(api, repo, pull, run):
+    """Wait only for GitHub's exact current-run PR locator to settle.
+
+    The pull-request event, live pull and immutable operation already bind the
+    subject. This additional provider association is still required before a
+    funded effect. GitHub can publish the native run before its ``pull_requests``
+    locator, so retry only an empty locator on the same run/attempt/head. A
+    contradictory locator, terminal run or any other drift remains terminal.
+    """
+    identity_fields = ("id", "head_sha", "run_attempt", "workflow_id", "workflow_url", "path", "event")
+    for attempt in range(1, 13):
+        current = api.call(f"repos/{repo}/actions/runs/{run['id']}")
+        require(all(current.get(field) == run.get(field) for field in identity_fields)
+                and native_required(current, repo)
+                and current.get("head_sha") == pull["head"]["sha"]
+                and current.get("status") in {"queued", "in_progress"},
+                "request-current-native-generation-drift")
+        associations = native_pull_locators(current, "request-native-association-malformed")
+        target = (pull["number"], pull["base"]["sha"], pull["head"]["sha"])
+        matches = [owner for owner in associations if owner == target]
+        require(len(matches) <= 1, "request-native-association-ambiguous")
+        if matches:
+            require(len(associations) == 1, "request-native-association-contradictory")
+            return current
+        require(not associations, "request-native-association-contradictory")
+        if attempt < 12:
+            time.sleep(5)
+    raise ControlError("request-native-association-missing")
 
 
 def supplementary_inventory(rows, head):
@@ -1392,10 +1502,17 @@ def supplementary_live_funding_bases(api, repo, pull):
 
 
 def reserve_request(api, repo, pull, source_sha, run_id, attempt):
+    target = None
+    if repo != "ltn-it/ansible-collection-supplementary":
+        target = (pull["number"], pull["base"]["sha"], pull["head"]["sha"])
     run = api.call(f"repos/{repo}/actions/runs/{run_id}")
     require(run.get("id") == run_id and native_required(run, repo)
             and run["head_sha"] == pull["head"]["sha"], "request-origin")
     require(run["run_attempt"] == attempt, "request-attempt-drift")
+    if repo != "ltn-it/ansible-collection-supplementary":
+        require(run.get("status") in {"queued", "in_progress"}, "request-origin")
+        direct_locators = native_pull_locators(run, "request-native-association-malformed")
+        require(direct_locators in ([], [target]), "request-native-association-contradictory")
     if repo == "ltn-it/ansible-collection-supplementary" and attempt > 1:
         supplementary_unfunded_common(api, repo, run, pull["head"]["sha"], before_attempt=attempt, source=source_sha)
     recovery = os.environ.get("REVIEW_RECOVERY_PLAN_SHA256", "")
@@ -1424,11 +1541,47 @@ def reserve_request(api, repo, pull, source_sha, run_id, attempt):
         later = supplementary_defer_generation(api, repo, pull, run, rows=runs)
         if later:
             raise SupplementaryDeferred(later)
-    owners = [r for r in runs if native_required(r, repo)
-              and any(pr.get("number") == pull["number"]
-                      and pr.get("base", {}).get("sha") == pull["base"]["sha"]
-                      and pr.get("head", {}).get("sha") == pull["head"]["sha"]
-                      for pr in r.get("pull_requests", []))]
+    native_rows = [candidate for candidate in runs if native_required(candidate, repo)]
+    associations = {}
+    if repo != "ltn-it/ansible-collection-supplementary":
+        native_rows, associations = request_native_inventory(native_rows, pull, run_id)
+        if run_id in associations:
+            require(associations[run_id] in ([], [target]),
+                    "request-native-association-contradictory")
+        owners = [candidate for candidate in native_rows if target in associations[candidate["id"]]]
+        require(not any(identifier != run_id and not locators
+                        for identifier, locators in associations.items()),
+                "request-native-association-unresolved")
+    else:
+        owners = [candidate for candidate in native_rows
+                  if any(pr.get("number") == pull["number"]
+                         and pr.get("base", {}).get("sha") == pull["base"]["sha"]
+                         and pr.get("head", {}).get("sha") == pull["head"]["sha"]
+                         for pr in candidate.get("pull_requests", []))]
+    if repo != "ltn-it/ansible-collection-supplementary" and not any(owner["id"] == run_id for owner in owners):
+        current = current_native_owner(api, repo, pull, run)
+        # Refresh the inventory after the exact locator settles so that a newer
+        # genuine native generation cannot be hidden by the wait. Replace the
+        # current row only when the listing still lags the exact endpoint.
+        runs = api.pages(f"repos/{repo}/actions/runs?head_sha={pull['head']['sha']}", "workflow_runs")
+        native_rows = [candidate for candidate in runs
+                       if candidate.get("head_sha") == pull["head"]["sha"] and native_required(candidate, repo)]
+        native_rows, associations = request_native_inventory(native_rows, pull, run_id)
+        listed = [candidate for candidate in native_rows if candidate.get("id") == run_id]
+        require(len(listed) == 1
+                and all(listed[0].get(field) == run.get(field) for field in (
+                    "id", "head_sha", "run_attempt", "workflow_id", "workflow_url", "path", "event"))
+                and listed[0].get("status") in {"queued", "in_progress"},
+                "request-current-native-inventory-drift")
+        current_locators = associations[run_id]
+        require(current_locators in ([], [target]), "request-native-association-contradictory")
+        unresolved = [identifier for identifier, locators in associations.items()
+                      if identifier != run_id and not locators]
+        require(not unresolved, "request-native-association-unresolved")
+        owners = [candidate for candidate in native_rows if target in associations[candidate["id"]]]
+        if not any(owner["id"] == run_id for owner in owners):
+            require(not current_locators, "request-native-association-contradictory")
+            owners.append(current)
     require(any(owner["id"] == run_id for owner in owners), "request-native-association-missing")
     require(run_id == max(owner["id"] for owner in owners), "funding-current-native-generation-required")
     for owner in owners if repo != "ltn-it/ansible-collection-supplementary" else []:
@@ -1926,6 +2079,10 @@ def main():
         import workflow_funding
         require(workflow_funding.finalized(api, repo, pull, native, event), "head-not-finalized-for-funded-review")
         if not reserve_or_defer(api, repo, pull, source_sha, native, operation, "Request current Copilot review"):
+            return
+        if copilot_review(api, repo, pull) is not None:
+            return
+        if copilot_delivery_pending(api, repo, pull):
             return
         live_pull(api, repo, number, expected)
         api.call(f"repos/{repo}/pulls/{number}/requested_reviewers", method="POST", data={"reviewers": [COPILOT]})
