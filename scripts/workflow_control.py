@@ -545,7 +545,12 @@ def copilot_deliveries(api, repo, pull):
     runs = api.pages(f"repos/{repo}/actions/workflows/{identifier}/runs", "workflow_runs")
     require(all(type(run) is dict for run in runs), "native-copilot-workflow-run-inventory")
     head = sha(pull["head"]["sha"])
-    candidates = [run for run in runs if run.get("head_sha") == head]
+    # Validate the workflow ledger's head keys before using them as a filter.
+    # A missing or malformed key must not hide an otherwise current delivery
+    # and thereby authorize another funded review request.
+    for run in runs:
+        sha(run.get("head_sha"))
+    candidates = [run for run in runs if run["head_sha"] == head]
     require(all(type(run.get("id")) is int and run["id"] > 0
                 and run.get("workflow_id") == identifier
                 and run.get("path") == COPILOT_WORKFLOW
@@ -1095,11 +1100,12 @@ def current_native_owner(api, repo, pull, run):
     locator, so retry only an empty locator on the same run/attempt/head. A
     contradictory locator, terminal run or any other drift remains terminal.
     """
+    identity_fields = ("id", "head_sha", "run_attempt", "workflow_id", "workflow_url", "path", "event")
     for attempt in range(1, 13):
         current = api.call(f"repos/{repo}/actions/runs/{run['id']}")
-        require(current.get("id") == run["id"] and native_required(current, repo)
+        require(all(current.get(field) == run.get(field) for field in identity_fields)
+                and native_required(current, repo)
                 and current.get("head_sha") == pull["head"]["sha"]
-                and current.get("run_attempt") == run["run_attempt"]
                 and current.get("status") in {"queued", "in_progress"},
                 "request-current-native-generation-drift")
         associations = current.get("pull_requests")
@@ -1497,14 +1503,29 @@ def reserve_request(api, repo, pull, source_sha, run_id, attempt):
         # genuine native generation cannot be hidden by the wait. Replace the
         # current row only when the listing still lags the exact endpoint.
         runs = api.pages(f"repos/{repo}/actions/runs?head_sha={pull['head']['sha']}", "workflow_runs")
+        native_rows = [candidate for candidate in runs
+                       if candidate.get("head_sha") == pull["head"]["sha"] and native_required(candidate, repo)]
+        require(len({candidate.get("id") for candidate in native_rows}) == len(native_rows),
+                "request-native-inventory-duplicate")
+        listed = [candidate for candidate in native_rows if candidate.get("id") == run_id]
+        require(len(listed) == 1
+                and all(listed[0].get(field) == run.get(field) for field in (
+                    "id", "head_sha", "run_attempt", "workflow_id", "workflow_url", "path", "event"))
+                and listed[0].get("status") in {"queued", "in_progress"}
+                and type(listed[0].get("pull_requests")) is list,
+                "request-current-native-inventory-drift")
+        unresolved = [candidate for candidate in native_rows
+                      if candidate.get("id") != run_id and candidate.get("pull_requests") == []]
+        require(not unresolved, "request-native-association-unresolved")
+        require(all(type(candidate.get("pull_requests")) is list for candidate in native_rows),
+                "request-native-association-malformed")
         owners = [r for r in runs if native_required(r, repo)
                   and any(pr.get("number") == pull["number"]
                           and pr.get("base", {}).get("sha") == pull["base"]["sha"]
                           and pr.get("head", {}).get("sha") == pull["head"]["sha"]
                           for pr in r.get("pull_requests", []))]
         if not any(owner["id"] == run_id for owner in owners):
-            require(any(candidate.get("id") == run_id and candidate.get("head_sha") == pull["head"]["sha"]
-                        for candidate in runs), "request-native-inventory-missing")
+            require(listed[0]["pull_requests"] == [], "request-native-association-contradictory")
             owners.append(current)
     require(any(owner["id"] == run_id for owner in owners), "request-native-association-missing")
     require(run_id == max(owner["id"] for owner in owners), "funding-current-native-generation-required")

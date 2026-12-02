@@ -171,6 +171,13 @@ class CopilotDeliveryLocatorTests(unittest.TestCase):
         with self.assertRaisesRegex(control.ControlError, 'pr-association-unavailable'):
             control.copilot_deliveries(api, REPO, value)
 
+    def test_every_workflow_ledger_head_is_validated_before_other_heads_are_discarded(self):
+        value = pull()
+        for invalid in (None, '', True, 'not-a-revision', 'g' * 40):
+            api = self.api(REPO, value, [delivery(id=21, head_sha=invalid, pull_requests=[])])
+            with self.subTest(head_sha=invalid), self.assertRaisesRegex(control.ControlError, 'invalid-revision'):
+                control.copilot_deliveries(api, REPO, value)
+
     def test_c45_existing_reviews_bind_without_another_request(self):
         cases = (
             ('ltn-it/ansible-collection-ubuntu', 720, '7cd3717f7da39e4a530e5154ae98675e4e22958b',
@@ -691,12 +698,24 @@ class ControlTests(unittest.TestCase):
         api.pages.side_effect = [[empty], [empty, newer]]
         with self.assertRaisesRegex(control.ControlError, 'funding-current-native-generation-required'):
             control.reserve_request(api, REPO, pull(), SOURCE, 10, 1)
+        unresolved = run(11) | {'status': 'in_progress', 'pull_requests': []}
+        api = Mock(); api.call.side_effect = [empty, settled]
+        api.pages.side_effect = [[empty], [empty, unresolved]]
+        with self.assertRaisesRegex(control.ControlError, 'association-unresolved'):
+            control.reserve_request(api, REPO, pull(), SOURCE, 10, 1)
         contradictory = empty | {'pull_requests': [{'number': 4, 'base': {'sha': BASE}, 'head': {'sha': HEAD}}]}
         api = Mock(); api.call.side_effect = [empty, contradictory]; api.pages.return_value = [empty]
         with patch.object(control.time, 'sleep') as wait, \
                 self.assertRaisesRegex(control.ControlError, 'association-contradictory'):
             control.reserve_request(api, REPO, pull(), SOURCE, 10, 1)
         wait.assert_not_called()
+        for drift in ({'run_attempt': 2}, {'workflow_id': 88}, {'status': 'completed'}):
+            changed = empty | drift
+            api = Mock(); api.call.side_effect = [empty, settled]
+            api.pages.side_effect = [[empty], [changed]]
+            with self.subTest(drift=drift), self.assertRaisesRegex(
+                    control.ControlError, 'current-native-inventory-drift'):
+                control.reserve_request(api, REPO, pull(), SOURCE, 10, 1)
 
     def test_renovate_is_narrow_and_other_renovate_still_requires_review(self):
         value = pull(control.RENOVATE)
