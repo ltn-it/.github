@@ -211,6 +211,12 @@ class CopilotDeliveryLocatorTests(unittest.TestCase):
                     control.ControlError, 'pr-association-ambiguous'):
                 control.copilot_deliveries(api, REPO, value)
 
+    def test_current_head_delivery_rejects_non_integer_workflow_id(self):
+        value = pull()
+        api = self.api(REPO, value, [delivery(workflow_id=314416134.0)])
+        with self.assertRaisesRegex(control.ControlError, 'native-copilot-workflow-run-drift'):
+            control.copilot_deliveries(api, REPO, value)
+
     def test_c45_existing_reviews_bind_without_another_request(self):
         cases = (
             ('ltn-it/ansible-collection-ubuntu', 720, '7cd3717f7da39e4a530e5154ae98675e4e22958b',
@@ -721,6 +727,32 @@ class ControlTests(unittest.TestCase):
             self.assertEqual(10, control.reserve_request(api, REPO, pull(), SOURCE, 10, 1))
         wait.assert_called_once_with(5)
         self.assertEqual(2, api.pages.call_count)
+
+    def test_strictly_older_empty_native_run_is_excluded_from_both_inventories(self):
+        value = pull(created_at='2026-10-15T00:00:10Z')
+        current = run() | {'created_at': '2026-10-15T00:00:11Z'}
+        older = run(9) | {'created_at': '2026-10-15T00:00:09Z', 'pull_requests': []}
+        api = Mock(); api.call.return_value = current; api.pages.return_value = [older, current]
+        self.assertEqual(10, control.reserve_request(api, REPO, value, SOURCE, 10, 1))
+
+        empty = current | {'pull_requests': []}
+        settled = current
+        api = Mock(); api.call.side_effect = [empty, settled]
+        api.pages.side_effect = [[older, empty], [older, empty]]
+        with patch.object(control.time, 'sleep') as wait:
+            self.assertEqual(10, control.reserve_request(api, REPO, value, SOURCE, 10, 1))
+        wait.assert_not_called()
+        self.assertEqual(2, api.pages.call_count)
+
+    def test_empty_native_run_with_unknown_or_equal_chronology_remains_unresolved(self):
+        value = pull(created_at='2026-10-15T00:00:10Z')
+        current = run() | {'created_at': '2026-10-15T00:00:11Z'}
+        for timestamp in (None, 'invalid', value['created_at'], '2026-10-15T00:00:11Z'):
+            historical = run(9) | {'created_at': timestamp, 'pull_requests': []}
+            api = Mock(); api.call.return_value = current; api.pages.return_value = [historical, current]
+            with self.subTest(timestamp=timestamp), self.assertRaisesRegex(
+                    control.ControlError, 'request-native-association-unresolved'):
+                control.reserve_request(api, REPO, value, SOURCE, 10, 1)
 
     def test_current_native_association_wait_never_accepts_drift_or_hides_a_newer_generation(self):
         empty = run() | {'status': 'in_progress', 'pull_requests': []}
@@ -1490,6 +1522,53 @@ class ControlTests(unittest.TestCase):
             review.assert_not_called()
             funding.assert_not_called()
         self.assertTrue(all(call.kwargs.get('method', 'GET') == 'GET' for call in api.call.call_args_list))
+
+    def test_request_copilot_rechecks_delivery_after_reservation_before_post(self):
+        import workflow_funding
+        value, native = pull(), run()
+        job = {'workflow_repository': REPO, 'workflow_file_path': control.WORKFLOW,
+               'workflow_sha': SOURCE, 'check_run_id': 123}
+        api = Mock()
+        api.call.side_effect = lambda path, **kwargs: (
+            (_ for _ in ()).throw(AssertionError('review request must not be posted'))
+            if kwargs.get('method') == 'POST' else native)
+        state = {'reserved': False}
+
+        def reserve(*_args, **_kwargs):
+            state['reserved'] = True
+            return True
+
+        def pending(*_args, **_kwargs):
+            return state['reserved']
+
+        with tempfile.TemporaryDirectory() as temp:
+            event = Path(temp) / 'event.json'
+            event.write_text(json.dumps({'pull_request': value}))
+            (Path(temp) / 'control-operation.json').write_bytes(control.canonical({
+                'version': 1, 'source_sha': SOURCE, 'binding': control.binding(value)}))
+            env = {'GITHUB_REPOSITORY': REPO, 'GITHUB_RUN_ID': '10', 'NATIVE_JOB': json.dumps(job),
+                   'GITHUB_EVENT_PATH': str(event)}
+            previous = Path.cwd()
+            try:
+                os.chdir(temp)
+                with patch.dict(os.environ, env), patch.object(sys, 'argv', ['control', 'request-copilot']), \
+                        patch.object(control, 'API', return_value=api), \
+                        patch.object(control, 'current_repository', return_value=1), \
+                        patch.object(control, 'live_pull', return_value=value) as live, \
+                        patch.object(control, 'policy', return_value={}), \
+                        patch.object(control, 'classify', return_value='copilot'), \
+                        patch.object(control, 'normal_approval_required', return_value=False), \
+                        patch.object(control, 'copilot_review', side_effect=[None, None]) as review, \
+                        patch.object(control, 'copilot_delivery_pending', side_effect=pending) as delivery_pending, \
+                        patch.object(control, 'reserve_or_defer', side_effect=reserve), \
+                        patch.object(workflow_funding, 'finalized', return_value=True):
+                    control.main()
+                self.assertEqual(2, review.call_count)
+                self.assertEqual(2, delivery_pending.call_count)
+                self.assertEqual(2, live.call_count)
+                self.assertTrue(state['reserved'])
+            finally:
+                os.chdir(previous)
 
     def test_unicode_operation_is_rejected_before_any_funded_effect(self):
         value = pull(body='界' * 50000)

@@ -498,13 +498,10 @@ def native_conversation_guard(api, repo, pull):
     return sorted({r["ruleset_id"] for r in guards})
 
 
-def associated_delivery(run, pull):
-    # A native service run created before this PR existed cannot reserve its
-    # review budget, even when branch deletion removed the old run's locator.
-    # Only strict native second-resolution UTC timestamps establish exclusion;
-    # missing, invalid or equal timestamps retain the existing fail-closed path.
+def strictly_predates_pull(run, pull):
+    """Return true only for an exact same-head run proven older than the PR."""
     times = [run.get("created_at"), pull.get("created_at")]
-    if (run.get("event") == "dynamic" and run.get("head_sha") == pull["head"]["sha"]
+    if (run.get("head_sha") == pull["head"]["sha"]
             and all(type(value) is str and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", value)
                     for value in times)):
         try:
@@ -512,8 +509,17 @@ def associated_delivery(run, pull):
         except ValueError:
             pass
         else:
-            if created < opened:
-                return False
+            return created < opened
+    return False
+
+
+def associated_delivery(run, pull):
+    # A native service run created before this PR existed cannot reserve its
+    # review budget, even when branch deletion removed the old run's locator.
+    # Only strict native second-resolution UTC timestamps establish exclusion;
+    # missing, invalid or equal timestamps retain the existing fail-closed path.
+    if run.get("event") == "dynamic" and strictly_predates_pull(run, pull):
+        return False
     associations = native_pull_locators(run, "native-copilot-pr-association-malformed")
     require(associations, "native-copilot-pr-association-unavailable")
     matches = [locator for locator in associations if locator[0] == pull["number"]]
@@ -539,6 +545,22 @@ def native_pull_locators(run, reason):
                 and re.fullmatch(r"[0-9a-f]{40}", value["head"]["sha"]), reason)
         locators.append((value["number"], value["base"]["sha"], value["head"]["sha"]))
     return locators
+
+
+def request_native_inventory(rows, pull, run_id):
+    """Validate every native row before excluding proven pre-PR empty rows."""
+    identifiers = [candidate.get("id") for candidate in rows]
+    require(all(type(identifier) is int and identifier > 0 for identifier in identifiers)
+            and len(set(identifiers)) == len(identifiers),
+            "request-native-inventory-duplicate")
+    associations = {candidate["id"]: native_pull_locators(
+        candidate, "request-native-association-malformed") for candidate in rows}
+    historical = {candidate["id"] for candidate in rows
+                  if candidate["id"] != run_id and not associations[candidate["id"]]
+                  and strictly_predates_pull(candidate, pull)}
+    return ([candidate for candidate in rows if candidate["id"] not in historical],
+            {identifier: locators for identifier, locators in associations.items()
+             if identifier not in historical})
 
 
 def copilot_deliveries(api, repo, pull):
@@ -577,7 +599,7 @@ def copilot_deliveries(api, repo, pull):
             "native-copilot-workflow-run-duplicate")
     candidates = [run for run in runs if run["head_sha"] == head]
     require(all(type(run.get("id")) is int and run["id"] > 0
-                and run.get("workflow_id") == identifier
+                and type(run.get("workflow_id")) is int and run["workflow_id"] == identifier
                 and run.get("path") == COPILOT_WORKFLOW
                 and run.get("event") == "dynamic" for run in candidates),
             "native-copilot-workflow-run-drift")
@@ -1522,12 +1544,7 @@ def reserve_request(api, repo, pull, source_sha, run_id, attempt):
     native_rows = [candidate for candidate in runs if native_required(candidate, repo)]
     associations = {}
     if repo != "ltn-it/ansible-collection-supplementary":
-        identifiers = [candidate.get("id") for candidate in native_rows]
-        require(all(type(identifier) is int and identifier > 0 for identifier in identifiers)
-                and len(set(identifiers)) == len(identifiers),
-                "request-native-inventory-duplicate")
-        associations = {candidate["id"]: native_pull_locators(
-            candidate, "request-native-association-malformed") for candidate in native_rows}
+        native_rows, associations = request_native_inventory(native_rows, pull, run_id)
         if run_id in associations:
             require(associations[run_id] in ([], [target]),
                     "request-native-association-contradictory")
@@ -1549,12 +1566,7 @@ def reserve_request(api, repo, pull, source_sha, run_id, attempt):
         runs = api.pages(f"repos/{repo}/actions/runs?head_sha={pull['head']['sha']}", "workflow_runs")
         native_rows = [candidate for candidate in runs
                        if candidate.get("head_sha") == pull["head"]["sha"] and native_required(candidate, repo)]
-        identifiers = [candidate.get("id") for candidate in native_rows]
-        require(all(type(identifier) is int and identifier > 0 for identifier in identifiers)
-                and len(set(identifiers)) == len(identifiers),
-                "request-native-inventory-duplicate")
-        associations = {candidate["id"]: native_pull_locators(
-            candidate, "request-native-association-malformed") for candidate in native_rows}
+        native_rows, associations = request_native_inventory(native_rows, pull, run_id)
         listed = [candidate for candidate in native_rows if candidate.get("id") == run_id]
         require(len(listed) == 1
                 and all(listed[0].get(field) == run.get(field) for field in (
@@ -2067,6 +2079,10 @@ def main():
         import workflow_funding
         require(workflow_funding.finalized(api, repo, pull, native, event), "head-not-finalized-for-funded-review")
         if not reserve_or_defer(api, repo, pull, source_sha, native, operation, "Request current Copilot review"):
+            return
+        if copilot_review(api, repo, pull) is not None:
+            return
+        if copilot_delivery_pending(api, repo, pull):
             return
         live_pull(api, repo, number, expected)
         api.call(f"repos/{repo}/pulls/{number}/requested_reviewers", method="POST", data={"reviewers": [COPILOT]})
