@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import workflow_control as control
@@ -111,9 +111,131 @@ def native_review(**changes):
 
 def delivery(**changes):
     return {'id': 20, 'run_attempt': 1, 'path': 'dynamic/agents/copilot-pull-request-reviewer',
+            'workflow_id': 314416134,
             'event': 'dynamic', 'status': 'completed', 'conclusion': 'success', 'head_sha': HEAD,
             'run_started_at': '2026-10-15T00:00:00Z', 'updated_at': '2026-10-15T00:00:10Z',
             'pull_requests': run()['pull_requests']} | changes
+
+
+def copilot_workflow(repo=REPO, identifier=314416134, **changes):
+    return {'id': identifier, 'path': control.COPILOT_WORKFLOW, 'state': 'active',
+            'url': f'https://api.github.com/repos/{repo}/actions/workflows/{identifier}'} | changes
+
+
+def legacy_copilot_deliveries(api, repo, value):
+    """Keep non-locator unit tests focused on their existing review contract."""
+    runs = api.pages(f"repos/{repo}/actions/runs?head_sha={value['head']['sha']}", "workflow_runs")
+    return [run for run in runs if run.get('path') == control.COPILOT_WORKFLOW
+            and control.associated_delivery(run, value)]
+
+
+class CopilotDeliveryLocatorTests(unittest.TestCase):
+    def api(self, repo, value, deliveries, reviews=None):
+        api = Mock()
+        identifier = 314416134
+
+        def pages(path, key=None):
+            if path == f'repos/{repo}/actions/workflows':
+                return [copilot_workflow(repo, identifier)]
+            if path == f'repos/{repo}/actions/workflows/{identifier}/runs':
+                return deliveries
+            if path == f"repos/{repo}/actions/runs?head_sha={value['head']['sha']}":
+                return []
+            if path == f"repos/{repo}/pulls/{value['number']}/reviews":
+                return reviews or []
+            if path.endswith('/comments'):
+                return []
+            raise AssertionError(path)
+
+        api.pages.side_effect = pages
+        return api
+
+    def test_workflow_ledger_finds_dynamic_run_omitted_by_head_index(self):
+        value = pull()
+        api = self.api(REPO, value, [delivery()], [native_review()])
+        generic = f'repos/{REPO}/actions/runs?head_sha={HEAD}'
+        self.assertEqual([], api.pages(generic, 'workflow_runs'))
+        api.pages.reset_mock()
+        proof = control.copilot_review(api, REPO, value)
+        self.assertEqual(20, proof['service_run'])
+        self.assertNotIn(call(generic, 'workflow_runs'), api.pages.call_args_list)
+
+    def test_other_heads_are_filtered_before_pr_association_and_current_drift_fails_closed(self):
+        value = pull()
+        foreign = delivery(id=21, head_sha='f' * 40, pull_requests=[])
+        other_pr = delivery(id=22, pull_requests=[{
+            'number': 44, 'base': {'sha': BASE}, 'head': {'sha': HEAD}}])
+        api = self.api(REPO, value, [foreign, other_pr])
+        self.assertEqual([], control.copilot_deliveries(api, REPO, value))
+        api = self.api(REPO, value, [delivery(pull_requests=[])])
+        with self.assertRaisesRegex(control.ControlError, 'pr-association-unavailable'):
+            control.copilot_deliveries(api, REPO, value)
+
+    def test_c45_existing_reviews_bind_without_another_request(self):
+        cases = (
+            ('ltn-it/ansible-collection-ubuntu', 720, '7cd3717f7da39e4a530e5154ae98675e4e22958b',
+             'a3b45287d4bff15867794f0c4d7e1425198a8c38', 6155162749, 46928191029),
+            ('ltn-it/modulix-validation', 555, '93ae7dfbd4e875cb5c217326bcbc5b7bd125d802',
+             '535e5e9da1d84fcfab4ce828633f8556782bd6d6', 6155167767, 46928204617),
+        )
+        for repo, number, base, head, review_id, run_id in cases:
+            value = pull(number=number)
+            value['base']['sha'], value['head']['sha'] = base, head
+            review = native_review(id=review_id, commit_id=head, submitted_at='2026-12-02T16:46:11Z')
+            producer = delivery(id=run_id, head_sha=head, run_started_at='2026-12-02T16:44:04Z',
+                pull_requests=[{'number': number, 'base': {'sha': base}, 'head': {'sha': head}}])
+            api = self.api(repo, value, [producer], [review])
+            with self.subTest(repo=repo):
+                self.assertEqual(run_id, control.copilot_review(api, repo, value)['service_run'])
+
+    def test_c45_existing_reviews_make_classification_skip_another_request(self):
+        cases = (
+            ('ltn-it/ansible-collection-ubuntu', 720, '7cd3717f7da39e4a530e5154ae98675e4e22958b',
+             'a3b45287d4bff15867794f0c4d7e1425198a8c38', 6155162749, 46928191029),
+            ('ltn-it/modulix-validation', 555, '93ae7dfbd4e875cb5c217326bcbc5b7bd125d802',
+             '535e5e9da1d84fcfab4ce828633f8556782bd6d6', 6155167767, 46928204617),
+        )
+        for repo, number, base, head, review_id, run_id in cases:
+            value = pull(number=number)
+            value['base'].update(sha=base, repo={'full_name': repo})
+            value['head'].update(sha=head, repo={'full_name': repo})
+            review = native_review(id=review_id, commit_id=head, submitted_at='2026-12-02T16:46:11Z')
+            producer = delivery(id=run_id, head_sha=head, run_started_at='2026-12-02T16:44:04Z',
+                pull_requests=[{'number': number, 'base': {'sha': base}, 'head': {'sha': head}}])
+            api = self.api(repo, value, [producer], [review])
+            native = run(99) | {'head_sha': head}
+            api.call.side_effect = lambda path, **_kwargs: (
+                native if path == f'repos/{repo}/actions/runs/99'
+                else value if path == f'repos/{repo}/pulls/{number}'
+                else (_ for _ in ()).throw(AssertionError(path)))
+            job = {'workflow_repository': REPO, 'workflow_file_path': control.WORKFLOW,
+                   'workflow_sha': SOURCE, 'check_run_id': 123}
+            with tempfile.TemporaryDirectory() as temp:
+                event = Path(temp) / 'event.json'
+                event.write_text(json.dumps({'pull_request': value}))
+                output = Path(temp) / 'output'
+                env = {'GITHUB_REPOSITORY': repo, 'GITHUB_RUN_ID': '99', 'NATIVE_JOB': json.dumps(job),
+                       'GITHUB_EVENT_PATH': str(event), 'GITHUB_OUTPUT': str(output)}
+                previous = Path.cwd()
+                try:
+                    os.chdir(temp)
+                    with self.subTest(repo=repo), patch.dict(os.environ, env), \
+                            patch.object(sys, 'argv', ['control', 'classify']), \
+                            patch.object(control, 'API', return_value=api), \
+                            patch.object(control, 'current_repository', return_value=1), \
+                            patch.object(control, 'native_required', return_value=True), \
+                            patch.object(control, 'policy', return_value={}), \
+                            patch.object(control, 'classify', return_value='copilot'), \
+                            patch.object(control, 'normal_approval_required', return_value=False), \
+                            patch.object(control, 'copilot_delivery_pending', side_effect=AssertionError(
+                                'existing review must prevent another request')) as pending:
+                        control.main()
+                    self.assertIn('request_needed=false\n', output.read_text())
+                    pending.assert_not_called()
+                finally:
+                    os.chdir(previous)
+            self.assertTrue(all(call.kwargs.get('method', 'GET') == 'GET'
+                                for call in api.call.call_args_list))
 
 
 class NativeAPIReadTests(unittest.TestCase):
@@ -351,6 +473,10 @@ class ControlTests(unittest.TestCase):
         guard = patch.object(control, "current_repository", return_value=1112629689)
         guard.start()
         self.addCleanup(guard.stop)
+        copilot_locator = patch.object(
+            control, 'copilot_deliveries', side_effect=legacy_copilot_deliveries)
+        copilot_locator.start()
+        self.addCleanup(copilot_locator.stop)
 
     def test_new_source_retains_current_native_ingress_without_consumer_self_admission(self):
         current = '5b72a68a352bd926620b0487b867f80bba774a2f'
@@ -1407,6 +1533,12 @@ def generated_fixture():
 
 
 class GeneratedLockTests(unittest.TestCase):
+    def setUp(self):
+        self.copilot_locator = patch.object(
+            control, 'copilot_deliveries', side_effect=legacy_copilot_deliveries)
+        self.copilot_locator.start()
+        self.addCleanup(self.copilot_locator.stop)
+
     def test_explicit_protected_admission_recognizes_native_exclusion(self):
         api, value, descriptor, *_ = generated_fixture()
         with patch.object(control, 'GENERATED_LOCK_ADMISSIONS', (descriptor,), create=True):
@@ -1646,6 +1778,12 @@ def source_generated_fixture():
 
 
 class SourceGeneratedLockTests(unittest.TestCase):
+    def setUp(self):
+        self.copilot_locator = patch.object(
+            control, 'copilot_deliveries', side_effect=legacy_copilot_deliveries)
+        self.copilot_locator.start()
+        self.addCleanup(self.copilot_locator.stop)
+
     def registered(self, fixture):
         from contextlib import ExitStack
         stack = ExitStack()
@@ -1845,7 +1983,14 @@ class SourceLiteralRegistryTests(unittest.TestCase):
 
     def test_other_pr_review_is_identical_with_populated_source_registry(self):
         def evaluate():
-            api=Mock();api.pages.side_effect=[[native_review()],[delivery()],[]]
+            api=Mock()
+            def pages(path,key=None):
+                if path == f'repos/{REPO}/pulls/3/reviews': return [native_review()]
+                if path == f'repos/{REPO}/actions/workflows': return [copilot_workflow()]
+                if path == f'repos/{REPO}/actions/workflows/314416134/runs': return [delivery()]
+                if path.endswith('/comments'): return []
+                raise AssertionError(path)
+            api.pages.side_effect=pages
             result=control.copilot_review(api,REPO,pull())
             self.assertTrue(all(c.kwargs.get('method','GET')=='GET' for c in api.call.call_args_list))
             return result

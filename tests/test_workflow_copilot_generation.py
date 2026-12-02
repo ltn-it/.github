@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import workflow_control as control
-from test_workflow_control import REPO, delivery, native_review, pull
+from test_workflow_control import REPO, copilot_workflow, delivery, native_review, pull
 
 
 class CopilotGenerationTests(unittest.TestCase):
@@ -15,10 +15,26 @@ class CopilotGenerationTests(unittest.TestCase):
     BEFORE = '2026-10-14T22:59:59Z'
     AFTER = '2026-10-14T23:00:01Z'
 
-    def pending(self, deliveries):
+    def api(self, deliveries, *, reviews=None):
         api = Mock()
         api.call.return_value = {'users': []}
-        api.pages.return_value = deliveries
+
+        def pages(path, key=None):
+            if path == f'repos/{REPO}/actions/workflows':
+                return [copilot_workflow()]
+            if path == f'repos/{REPO}/actions/workflows/314416134/runs':
+                return deliveries
+            if path == f'repos/{REPO}/pulls/3/reviews':
+                return reviews or []
+            if path == f'repos/{REPO}/pulls/3/comments' or path.endswith('/comments'):
+                return []
+            raise AssertionError(path)
+
+        api.pages.side_effect = pages
+        return api
+
+    def pending(self, deliveries):
+        api = self.api(deliveries)
         return control.copilot_delivery_pending(api, REPO, pull(created_at=self.CREATED))
 
     def test_older_empty_locator_does_not_reserve_a_later_pr_request(self):
@@ -37,10 +53,8 @@ class CopilotGenerationTests(unittest.TestCase):
                           delivery(id=21, created_at=self.AFTER, conclusion='failure')])
 
     def test_later_native_review_uses_only_its_actual_current_producer(self):
-        api = Mock()
-        api.pages.side_effect = [[native_review()],
-                                 [delivery(created_at=self.BEFORE, pull_requests=[]),
-                                  delivery(id=21, created_at=self.AFTER)], []]
+        api = self.api([delivery(created_at=self.BEFORE, pull_requests=[]),
+                        delivery(id=21, created_at=self.AFTER)], reviews=[native_review()])
         result = control.copilot_review(api, REPO, pull(created_at=self.CREATED))
         self.assertEqual(21, result['service_run'])
 
@@ -64,9 +78,10 @@ class CopilotGenerationTests(unittest.TestCase):
             self.pending([current])
 
     def test_chronology_cannot_exclude_a_non_native_or_wrong_head_record(self):
-        for change in ({'event': 'pull_request'}, {'head_sha': 'f' * 40}):
-            with self.subTest(change=change), self.assertRaisesRegex(control.ControlError, 'pr-association-unavailable'):
-                self.pending([delivery(created_at=self.BEFORE, pull_requests=[], **change)])
+        with self.assertRaisesRegex(control.ControlError, 'native-copilot-workflow-run-drift'):
+            self.pending([delivery(created_at=self.BEFORE, pull_requests=[], event='pull_request')])
+        self.assertFalse(self.pending([
+            delivery(created_at=self.BEFORE, pull_requests=[], head_sha='f' * 40)]))
 
     def test_unknown_chronology_does_not_replace_a_valid_current_binding(self):
         self.assertTrue(self.pending([delivery(created_at='unknown', status='in_progress', conclusion=None)]))

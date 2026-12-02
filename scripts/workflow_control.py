@@ -39,6 +39,7 @@ RELEASE = ("lightning-it-release-automation[bot]", 307565056, "Bot")
 SYNC = ("lightning-it-shared-assets-sync[bot]", 307342877, "Bot")
 RENOVATE = ("renovate[bot]", 29139614, "Bot")
 COPILOT = "copilot-pull-request-reviewer[bot]"
+COPILOT_WORKFLOW = "dynamic/agents/copilot-pull-request-reviewer"
 AUTHORIZED_OPERATORS = frozenset({
     ("litroc", 76040632, "User"),
     ("litdeg", 247824904, "User"),
@@ -522,6 +523,39 @@ def associated_delivery(run, pull):
             and matches[0].get("base", {}).get("sha") == pull["base"]["sha"])
 
 
+def copilot_deliveries(api, repo, pull):
+    """Read the native Copilot ledger through its actual workflow index.
+
+    GitHub's repository-wide ``actions/runs?head_sha=`` index can omit dynamic
+    agent runs even though the workflow-specific ledger contains them. Resolve
+    the one active native workflow first, then discard other heads before any
+    PR-association decision. Unknown records on the current head fail closed.
+    """
+    workflows = api.pages(f"repos/{repo}/actions/workflows", "workflows")
+    require(all(type(workflow) is dict for workflow in workflows),
+            "native-copilot-workflow-inventory")
+    matches = [workflow for workflow in workflows
+               if workflow.get("path") == COPILOT_WORKFLOW and workflow.get("state") == "active"]
+    require(len(matches) == 1, "native-copilot-workflow-missing-or-ambiguous")
+    workflow = matches[0]
+    identifier = workflow.get("id")
+    require(type(identifier) is int and identifier > 0
+            and workflow.get("url") == f"https://api.github.com/repos/{repo}/actions/workflows/{identifier}",
+            "native-copilot-workflow-identity")
+    runs = api.pages(f"repos/{repo}/actions/workflows/{identifier}/runs", "workflow_runs")
+    require(all(type(run) is dict for run in runs), "native-copilot-workflow-run-inventory")
+    head = sha(pull["head"]["sha"])
+    candidates = [run for run in runs if run.get("head_sha") == head]
+    require(all(type(run.get("id")) is int and run["id"] > 0
+                and run.get("workflow_id") == identifier
+                and run.get("path") == COPILOT_WORKFLOW
+                and run.get("event") == "dynamic" for run in candidates),
+            "native-copilot-workflow-run-drift")
+    require(len({run["id"] for run in candidates}) == len(candidates),
+            "native-copilot-workflow-run-duplicate")
+    return [run for run in candidates if associated_delivery(run, pull)]
+
+
 # This exact source-owned admission requires independent native source selection.
 # Consumer inputs cannot populate or override the protected registry.
 GENERATED_LOCK_ADMISSIONS = (
@@ -947,9 +981,7 @@ def copilot_review(api, repo, pull):
     if not current:
         return None
     require(not any(r.get("state") == "DISMISSED" for r in current), "copilot-review-not-accepted")
-    runs = api.pages(f"repos/{repo}/actions/runs?head_sha={pull['head']['sha']}", "workflow_runs")
-    deliveries = [r for r in runs if r.get("path") == "dynamic/agents/copilot-pull-request-reviewer"
-                  and associated_delivery(r, pull)]
+    deliveries = copilot_deliveries(api, repo, pull)
     eligible = []
     for review in current:
         # Native publication is asynchronous: observed run 38705673721 ended
@@ -1024,9 +1056,7 @@ def copilot_delivery_pending(api, repo, pull):
     requested = api.call(f"repos/{repo}/pulls/{pull['number']}/requested_reviewers")
     if any(user.get("id") == 175728472 for user in requested["users"]):
         return True
-    runs = api.pages(f"repos/{repo}/actions/runs?head_sha={pull['head']['sha']}", "workflow_runs")
-    deliveries = [run for run in runs if run.get("path") == "dynamic/agents/copilot-pull-request-reviewer"
-                  and associated_delivery(run, pull)]
+    deliveries = copilot_deliveries(api, repo, pull)
     require(not any(run.get("status") == "completed" and run.get("conclusion") != "success" for run in deliveries),
             "native-copilot-delivery-failed-no-automatic-retry")
     return bool(deliveries)
