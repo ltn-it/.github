@@ -28,6 +28,7 @@ PREFIX = "repos/" + REPOSITORY
 MAIN = "c2a251041b121e59809b06e158b52dc6df81a0a3"
 BASELINE = "4af68360a5d5625f9407e3f91b0549b33994f5d3"
 SOURCE = "530b8fb175b7fccf238b03aab652bd5ee2ad2a41"
+COPILOT_WORKFLOW_ID = 314416134
 QUALITY = [
     {"workflow": ".github/workflows/repository-quality.yml", "job": "repository / quality"},
     {"workflow": ".github/workflows/validation-contracts.yml", "job": "validation / contracts"},
@@ -73,6 +74,21 @@ class NativeCapture:
         self.calls.append(path)
         if getattr(self, "on_read", None) is not None:
             self.on_read(path)
+        if path == f"{PREFIX}/actions/workflows":
+            return {"total_count": 1, "workflows": [{
+                "id": COPILOT_WORKFLOW_ID, "path": control.COPILOT_WORKFLOW, "state": "active",
+                "url": f"https://api.github.com/{PREFIX}/actions/workflows/{COPILOT_WORKFLOW_ID}",
+            }]}
+        if path == f"{PREFIX}/actions/workflows/{COPILOT_WORKFLOW_ID}/runs":
+            runs = {}
+            for key, value in self.records.items():
+                if not key.startswith(f"{PREFIX}/actions/runs?head_sha="):
+                    continue
+                for run in value["workflow_runs"]:
+                    if run.get("workflow_id") == COPILOT_WORKFLOW_ID:
+                        runs[run["id"]] = copy.deepcopy(run)
+            values = [runs[identifier] for identifier in sorted(runs)]
+            return {"total_count": len(values), "workflow_runs": values}
         if path in self.records:
             return copy.deepcopy(self.records[path])
         # Scalar check reads remain tied to the original head inventory.

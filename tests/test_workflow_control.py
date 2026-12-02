@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import workflow_control as control
@@ -29,6 +29,7 @@ def run(number=10, source=SOURCE):
     return {'id': number, 'run_attempt': 1, 'head_sha': HEAD,
             'path': control.WORKFLOW, 'workflow_id': 77,
             'workflow_url': f'https://api.github.com/repos/{REPO}/actions/required_workflows/77',
+            'status': 'in_progress', 'conclusion': None,
             'pull_requests': [{'number': 3, 'base': {'sha': BASE}, 'head': {'sha': HEAD}}]}
 
 
@@ -111,9 +112,176 @@ def native_review(**changes):
 
 def delivery(**changes):
     return {'id': 20, 'run_attempt': 1, 'path': 'dynamic/agents/copilot-pull-request-reviewer',
+            'workflow_id': 314416134,
             'event': 'dynamic', 'status': 'completed', 'conclusion': 'success', 'head_sha': HEAD,
             'run_started_at': '2026-10-15T00:00:00Z', 'updated_at': '2026-10-15T00:00:10Z',
             'pull_requests': run()['pull_requests']} | changes
+
+
+def copilot_workflow(repo=REPO, identifier=314416134, **changes):
+    return {'id': identifier, 'path': control.COPILOT_WORKFLOW, 'state': 'active',
+            'url': f'https://api.github.com/repos/{repo}/actions/workflows/{identifier}'} | changes
+
+
+def legacy_copilot_deliveries(api, repo, value):
+    """Keep non-locator unit tests focused on their existing review contract."""
+    runs = api.pages(f"repos/{repo}/actions/runs?head_sha={value['head']['sha']}", "workflow_runs")
+    return [run for run in runs if run.get('path') == control.COPILOT_WORKFLOW
+            and control.associated_delivery(run, value)]
+
+
+class CopilotDeliveryLocatorTests(unittest.TestCase):
+    def api(self, repo, value, deliveries, reviews=None):
+        api = Mock()
+        identifier = 314416134
+
+        def pages(path, key=None):
+            if path == f'repos/{repo}/actions/workflows':
+                return [copilot_workflow(repo, identifier)]
+            if path == f'repos/{repo}/actions/workflows/{identifier}/runs':
+                return deliveries
+            if path == f"repos/{repo}/actions/runs?head_sha={value['head']['sha']}":
+                return []
+            if path == f"repos/{repo}/pulls/{value['number']}/reviews":
+                return reviews or []
+            if path.endswith('/comments'):
+                return []
+            raise AssertionError(path)
+
+        api.pages.side_effect = pages
+        return api
+
+    def test_workflow_ledger_finds_dynamic_run_omitted_by_head_index(self):
+        value = pull()
+        api = self.api(REPO, value, [delivery()], [native_review()])
+        generic = f'repos/{REPO}/actions/runs?head_sha={HEAD}'
+        self.assertEqual([], api.pages(generic, 'workflow_runs'))
+        api.pages.reset_mock()
+        proof = control.copilot_review(api, REPO, value)
+        self.assertEqual(20, proof['service_run'])
+        self.assertNotIn(call(generic, 'workflow_runs'), api.pages.call_args_list)
+
+    def test_other_heads_are_filtered_before_pr_association_and_current_drift_fails_closed(self):
+        value = pull()
+        foreign = delivery(id=21, head_sha='f' * 40, pull_requests=[])
+        other_pr = delivery(id=22, pull_requests=[{
+            'number': 44, 'base': {'sha': BASE}, 'head': {'sha': HEAD}}])
+        api = self.api(REPO, value, [foreign, other_pr])
+        self.assertEqual([], control.copilot_deliveries(api, REPO, value))
+        api = self.api(REPO, value, [delivery(pull_requests=[])])
+        with self.assertRaisesRegex(control.ControlError, 'pr-association-unavailable'):
+            control.copilot_deliveries(api, REPO, value)
+
+    def test_every_workflow_ledger_head_is_validated_before_other_heads_are_discarded(self):
+        value = pull()
+        for invalid in (None, '', True, 'not-a-revision', 'g' * 40):
+            api = self.api(REPO, value, [delivery(id=21, head_sha=invalid, pull_requests=[])])
+            with self.subTest(head_sha=invalid), self.assertRaisesRegex(control.ControlError, 'invalid-revision'):
+                control.copilot_deliveries(api, REPO, value)
+
+    def test_every_workflow_ledger_run_id_is_positive_and_unique_before_head_filtering(self):
+        value = pull()
+        foreign = delivery(id=21, head_sha='f' * 40, pull_requests=[])
+        for rows in ([foreign, foreign | {'head_sha': 'e' * 40}, delivery()],
+                     [foreign | {'id': 0}, delivery()],
+                     [foreign | {'id': True}, delivery()]):
+            api = self.api(REPO, value, rows)
+            with self.subTest(rows=rows), self.assertRaisesRegex(
+                    control.ControlError, 'workflow-run-(duplicate|identity)'):
+                control.copilot_deliveries(api, REPO, value)
+
+    def test_current_head_delivery_rejects_malformed_pr_locators(self):
+        value = pull()
+        malformed = ([{}], [{'number': 3}],
+                     [{'number': 0, 'base': {'sha': BASE}, 'head': {'sha': HEAD}}],
+                     [{'number': 3, 'base': {'sha': 'bad'}, 'head': {'sha': HEAD}}])
+        for locators in malformed:
+            api = self.api(REPO, value, [delivery(pull_requests=locators)])
+            with self.subTest(locators=locators), self.assertRaisesRegex(
+                    control.ControlError, 'pr-association-malformed'):
+                control.copilot_deliveries(api, REPO, value)
+
+    def test_current_head_delivery_rejects_duplicate_or_mixed_pr_locators(self):
+        value = pull()
+        exact = delivery()["pull_requests"][0]
+        foreign = {'number': 4, 'base': {'sha': BASE}, 'head': {'sha': HEAD}}
+        for locators in ([exact, exact], [exact, foreign]):
+            api = self.api(REPO, value, [delivery(pull_requests=locators)])
+            with self.subTest(locators=locators), self.assertRaisesRegex(
+                    control.ControlError, 'pr-association-ambiguous'):
+                control.copilot_deliveries(api, REPO, value)
+
+    def test_current_head_delivery_rejects_non_integer_workflow_id(self):
+        value = pull()
+        api = self.api(REPO, value, [delivery(workflow_id=314416134.0)])
+        with self.assertRaisesRegex(control.ControlError, 'native-copilot-workflow-run-drift'):
+            control.copilot_deliveries(api, REPO, value)
+
+    def test_c45_existing_reviews_bind_without_another_request(self):
+        cases = (
+            ('ltn-it/ansible-collection-ubuntu', 720, '7cd3717f7da39e4a530e5154ae98675e4e22958b',
+             'a3b45287d4bff15867794f0c4d7e1425198a8c38', 6155162749, 46928191029),
+            ('ltn-it/modulix-validation', 555, '93ae7dfbd4e875cb5c217326bcbc5b7bd125d802',
+             '535e5e9da1d84fcfab4ce828633f8556782bd6d6', 6155167767, 46928204617),
+        )
+        for repo, number, base, head, review_id, run_id in cases:
+            value = pull(number=number)
+            value['base']['sha'], value['head']['sha'] = base, head
+            review = native_review(id=review_id, commit_id=head, submitted_at='2026-12-02T16:46:11Z')
+            producer = delivery(id=run_id, head_sha=head, run_started_at='2026-12-02T16:44:04Z',
+                pull_requests=[{'number': number, 'base': {'sha': base}, 'head': {'sha': head}}])
+            api = self.api(repo, value, [producer], [review])
+            with self.subTest(repo=repo):
+                self.assertEqual(run_id, control.copilot_review(api, repo, value)['service_run'])
+
+    def test_c45_existing_reviews_make_classification_skip_another_request(self):
+        cases = (
+            ('ltn-it/ansible-collection-ubuntu', 720, '7cd3717f7da39e4a530e5154ae98675e4e22958b',
+             'a3b45287d4bff15867794f0c4d7e1425198a8c38', 6155162749, 46928191029),
+            ('ltn-it/modulix-validation', 555, '93ae7dfbd4e875cb5c217326bcbc5b7bd125d802',
+             '535e5e9da1d84fcfab4ce828633f8556782bd6d6', 6155167767, 46928204617),
+        )
+        for repo, number, base, head, review_id, run_id in cases:
+            value = pull(number=number)
+            value['base'].update(sha=base, repo={'full_name': repo})
+            value['head'].update(sha=head, repo={'full_name': repo})
+            review = native_review(id=review_id, commit_id=head, submitted_at='2026-12-02T16:46:11Z')
+            producer = delivery(id=run_id, head_sha=head, run_started_at='2026-12-02T16:44:04Z',
+                pull_requests=[{'number': number, 'base': {'sha': base}, 'head': {'sha': head}}])
+            api = self.api(repo, value, [producer], [review])
+            native = run(99) | {'head_sha': head}
+            api.call.side_effect = lambda path, **_kwargs: (
+                native if path == f'repos/{repo}/actions/runs/99'
+                else value if path == f'repos/{repo}/pulls/{number}'
+                else (_ for _ in ()).throw(AssertionError(path)))
+            job = {'workflow_repository': REPO, 'workflow_file_path': control.WORKFLOW,
+                   'workflow_sha': SOURCE, 'check_run_id': 123}
+            with tempfile.TemporaryDirectory() as temp:
+                event = Path(temp) / 'event.json'
+                event.write_text(json.dumps({'pull_request': value}))
+                output = Path(temp) / 'output'
+                env = {'GITHUB_REPOSITORY': repo, 'GITHUB_RUN_ID': '99', 'NATIVE_JOB': json.dumps(job),
+                       'GITHUB_EVENT_PATH': str(event), 'GITHUB_OUTPUT': str(output)}
+                previous = Path.cwd()
+                try:
+                    os.chdir(temp)
+                    with self.subTest(repo=repo), patch.dict(os.environ, env), \
+                            patch.object(sys, 'argv', ['control', 'classify']), \
+                            patch.object(control, 'API', return_value=api), \
+                            patch.object(control, 'current_repository', return_value=1), \
+                            patch.object(control, 'native_required', return_value=True), \
+                            patch.object(control, 'policy', return_value={}), \
+                            patch.object(control, 'classify', return_value='copilot'), \
+                            patch.object(control, 'normal_approval_required', return_value=False), \
+                            patch.object(control, 'copilot_delivery_pending', side_effect=AssertionError(
+                                'existing review must prevent another request')) as pending:
+                        control.main()
+                    self.assertIn('request_needed=false\n', output.read_text())
+                    pending.assert_not_called()
+                finally:
+                    os.chdir(previous)
+            self.assertTrue(all(call.kwargs.get('method', 'GET') == 'GET'
+                                for call in api.call.call_args_list))
 
 
 class NativeAPIReadTests(unittest.TestCase):
@@ -351,6 +519,10 @@ class ControlTests(unittest.TestCase):
         guard = patch.object(control, "current_repository", return_value=1112629689)
         guard.start()
         self.addCleanup(guard.stop)
+        copilot_locator = patch.object(
+            control, 'copilot_deliveries', side_effect=legacy_copilot_deliveries)
+        copilot_locator.start()
+        self.addCleanup(copilot_locator.stop)
 
     def test_new_source_retains_current_native_ingress_without_consumer_self_admission(self):
         current = '5b72a68a352bd926620b0487b867f80bba774a2f'
@@ -541,6 +713,106 @@ class ControlTests(unittest.TestCase):
         api.pages.return_value = [run(10), run(11)]
         with self.assertRaisesRegex(control.ControlError, 'funding-current-native-generation-required'):
             control.reserve_request(api, REPO, pull(), SOURCE, 10, 1)
+
+    def test_current_native_association_may_settle_before_the_first_funded_effect(self):
+        empty = run() | {'status': 'in_progress', 'pull_requests': []}
+        settled = run() | {'status': 'in_progress'}
+        api = Mock()
+        api.call.side_effect = [empty, empty, settled]
+        # The exact run endpoint has settled while the head inventory still
+        # lags. The final inventory read is nevertheless required to exclude a
+        # newer native generation before accepting the exact current run.
+        api.pages.side_effect = [[empty], [empty]]
+        with patch.object(control.time, 'sleep') as wait:
+            self.assertEqual(10, control.reserve_request(api, REPO, pull(), SOURCE, 10, 1))
+        wait.assert_called_once_with(5)
+        self.assertEqual(2, api.pages.call_count)
+
+    def test_strictly_older_empty_native_run_is_excluded_from_both_inventories(self):
+        value = pull(created_at='2026-10-15T00:00:10Z')
+        current = run() | {'created_at': '2026-10-15T00:00:11Z'}
+        older = run(9) | {'created_at': '2026-10-15T00:00:09Z', 'pull_requests': []}
+        api = Mock(); api.call.return_value = current; api.pages.return_value = [older, current]
+        self.assertEqual(10, control.reserve_request(api, REPO, value, SOURCE, 10, 1))
+
+        empty = current | {'pull_requests': []}
+        settled = current
+        api = Mock(); api.call.side_effect = [empty, settled]
+        api.pages.side_effect = [[older, empty], [older, empty]]
+        with patch.object(control.time, 'sleep') as wait:
+            self.assertEqual(10, control.reserve_request(api, REPO, value, SOURCE, 10, 1))
+        wait.assert_not_called()
+        self.assertEqual(2, api.pages.call_count)
+
+    def test_empty_native_run_with_unknown_or_equal_chronology_remains_unresolved(self):
+        value = pull(created_at='2026-10-15T00:00:10Z')
+        current = run() | {'created_at': '2026-10-15T00:00:11Z'}
+        for timestamp in (None, 'invalid', value['created_at'], '2026-10-15T00:00:11Z'):
+            historical = run(9) | {'created_at': timestamp, 'pull_requests': []}
+            api = Mock(); api.call.return_value = current; api.pages.return_value = [historical, current]
+            with self.subTest(timestamp=timestamp), self.assertRaisesRegex(
+                    control.ControlError, 'request-native-association-unresolved'):
+                control.reserve_request(api, REPO, value, SOURCE, 10, 1)
+
+    def test_current_native_association_wait_never_accepts_drift_or_hides_a_newer_generation(self):
+        empty = run() | {'status': 'in_progress', 'pull_requests': []}
+        settled = run() | {'status': 'in_progress'}
+        newer = run(11) | {'status': 'in_progress'}
+        api = Mock()
+        api.call.side_effect = [empty, settled]
+        api.pages.side_effect = [[empty], [empty, newer]]
+        with self.assertRaisesRegex(control.ControlError, 'funding-current-native-generation-required'):
+            control.reserve_request(api, REPO, pull(), SOURCE, 10, 1)
+        unresolved = run(11) | {'status': 'in_progress', 'pull_requests': []}
+        api = Mock(); api.call.side_effect = [empty, settled]
+        api.pages.side_effect = [[empty], [empty, unresolved]]
+        with self.assertRaisesRegex(control.ControlError, 'association-unresolved'):
+            control.reserve_request(api, REPO, pull(), SOURCE, 10, 1)
+        contradictory = empty | {'pull_requests': [{'number': 4, 'base': {'sha': BASE}, 'head': {'sha': HEAD}}]}
+        api = Mock(); api.call.side_effect = [empty, contradictory]; api.pages.return_value = [empty]
+        with patch.object(control.time, 'sleep') as wait, \
+                self.assertRaisesRegex(control.ControlError, 'association-contradictory'):
+            control.reserve_request(api, REPO, pull(), SOURCE, 10, 1)
+        wait.assert_not_called()
+        for drift in ({'run_attempt': 2}, {'workflow_id': 88}, {'status': 'completed'}):
+            changed = empty | drift
+            api = Mock(); api.call.side_effect = [empty, settled]
+            api.pages.side_effect = [[empty], [changed]]
+            with self.subTest(drift=drift), self.assertRaisesRegex(
+                    control.ControlError, 'current-native-inventory-drift'):
+                control.reserve_request(api, REPO, pull(), SOURCE, 10, 1)
+
+    def test_initial_native_inventory_rejects_unresolved_or_ambiguous_locators(self):
+        current = run()
+        unresolved = run(11) | {'pull_requests': []}
+        api = Mock(); api.call.return_value = current; api.pages.return_value = [current, unresolved]
+        with self.assertRaisesRegex(control.ControlError, 'association-unresolved'):
+            control.reserve_request(api, REPO, pull(), SOURCE, 10, 1)
+
+        foreign = {'number': 4, 'base': {'sha': BASE}, 'head': {'sha': HEAD}}
+        for locators in ([current['pull_requests'][0], current['pull_requests'][0]],
+                         [current['pull_requests'][0], foreign]):
+            mixed = current | {'pull_requests': locators}
+            api = Mock(); api.call.return_value = mixed; api.pages.return_value = [mixed]
+            with self.subTest(locators=locators), self.assertRaisesRegex(
+                    control.ControlError, 'association-contradictory'):
+                control.reserve_request(api, REPO, pull(), SOURCE, 10, 1)
+
+        for locators in ([{}], [{'number': 3}],
+                         [{'number': 3, 'base': {'sha': BASE}, 'head': {}}]):
+            malformed = run(11) | {'pull_requests': locators}
+            api = Mock(); api.call.return_value = current; api.pages.return_value = [current, malformed]
+            with self.subTest(locators=locators), self.assertRaisesRegex(
+                    control.ControlError, 'association-malformed'):
+                control.reserve_request(api, REPO, pull(), SOURCE, 10, 1)
+
+    def test_direct_current_run_rejects_contradictory_locator_or_terminal_state(self):
+        foreign = {'number': 4, 'base': {'sha': BASE}, 'head': {'sha': HEAD}}
+        for direct in (run() | {'pull_requests': [foreign]},
+                       run() | {'status': 'completed', 'conclusion': 'success'}):
+            api = Mock(); api.call.return_value = direct; api.pages.return_value = [run()]
+            with self.subTest(direct=direct), self.assertRaises(control.ControlError):
+                control.reserve_request(api, REPO, pull(), SOURCE, 10, 1)
 
     def test_renovate_is_narrow_and_other_renovate_still_requires_review(self):
         value = pull(control.RENOVATE)
@@ -1251,6 +1523,53 @@ class ControlTests(unittest.TestCase):
             funding.assert_not_called()
         self.assertTrue(all(call.kwargs.get('method', 'GET') == 'GET' for call in api.call.call_args_list))
 
+    def test_request_copilot_rechecks_delivery_after_reservation_before_post(self):
+        import workflow_funding
+        value, native = pull(), run()
+        job = {'workflow_repository': REPO, 'workflow_file_path': control.WORKFLOW,
+               'workflow_sha': SOURCE, 'check_run_id': 123}
+        api = Mock()
+        api.call.side_effect = lambda path, **kwargs: (
+            (_ for _ in ()).throw(AssertionError('review request must not be posted'))
+            if kwargs.get('method') == 'POST' else native)
+        state = {'reserved': False}
+
+        def reserve(*_args, **_kwargs):
+            state['reserved'] = True
+            return True
+
+        def pending(*_args, **_kwargs):
+            return state['reserved']
+
+        with tempfile.TemporaryDirectory() as temp:
+            event = Path(temp) / 'event.json'
+            event.write_text(json.dumps({'pull_request': value}))
+            (Path(temp) / 'control-operation.json').write_bytes(control.canonical({
+                'version': 1, 'source_sha': SOURCE, 'binding': control.binding(value)}))
+            env = {'GITHUB_REPOSITORY': REPO, 'GITHUB_RUN_ID': '10', 'NATIVE_JOB': json.dumps(job),
+                   'GITHUB_EVENT_PATH': str(event)}
+            previous = Path.cwd()
+            try:
+                os.chdir(temp)
+                with patch.dict(os.environ, env), patch.object(sys, 'argv', ['control', 'request-copilot']), \
+                        patch.object(control, 'API', return_value=api), \
+                        patch.object(control, 'current_repository', return_value=1), \
+                        patch.object(control, 'live_pull', return_value=value) as live, \
+                        patch.object(control, 'policy', return_value={}), \
+                        patch.object(control, 'classify', return_value='copilot'), \
+                        patch.object(control, 'normal_approval_required', return_value=False), \
+                        patch.object(control, 'copilot_review', side_effect=[None, None]) as review, \
+                        patch.object(control, 'copilot_delivery_pending', side_effect=pending) as delivery_pending, \
+                        patch.object(control, 'reserve_or_defer', side_effect=reserve), \
+                        patch.object(workflow_funding, 'finalized', return_value=True):
+                    control.main()
+                self.assertEqual(2, review.call_count)
+                self.assertEqual(2, delivery_pending.call_count)
+                self.assertEqual(2, live.call_count)
+                self.assertTrue(state['reserved'])
+            finally:
+                os.chdir(previous)
+
     def test_unicode_operation_is_rejected_before_any_funded_effect(self):
         value = pull(body='界' * 50000)
         job = {'workflow_repository': REPO, 'workflow_file_path': control.WORKFLOW,
@@ -1407,6 +1726,12 @@ def generated_fixture():
 
 
 class GeneratedLockTests(unittest.TestCase):
+    def setUp(self):
+        self.copilot_locator = patch.object(
+            control, 'copilot_deliveries', side_effect=legacy_copilot_deliveries)
+        self.copilot_locator.start()
+        self.addCleanup(self.copilot_locator.stop)
+
     def test_explicit_protected_admission_recognizes_native_exclusion(self):
         api, value, descriptor, *_ = generated_fixture()
         with patch.object(control, 'GENERATED_LOCK_ADMISSIONS', (descriptor,), create=True):
@@ -1646,6 +1971,12 @@ def source_generated_fixture():
 
 
 class SourceGeneratedLockTests(unittest.TestCase):
+    def setUp(self):
+        self.copilot_locator = patch.object(
+            control, 'copilot_deliveries', side_effect=legacy_copilot_deliveries)
+        self.copilot_locator.start()
+        self.addCleanup(self.copilot_locator.stop)
+
     def registered(self, fixture):
         from contextlib import ExitStack
         stack = ExitStack()
@@ -1845,9 +2176,23 @@ class SourceLiteralRegistryTests(unittest.TestCase):
 
     def test_other_pr_review_is_identical_with_populated_source_registry(self):
         def evaluate():
-            api=Mock();api.pages.side_effect=[[native_review()],[delivery()],[]]
-            result=control.copilot_review(api,REPO,pull())
+            api=Mock()
+            def pages(path,key=None):
+                if path == f'repos/{REPO}/pulls/3/reviews': return [native_review()]
+                if path == f'repos/{REPO}/actions/workflows': return [copilot_workflow()]
+                if path == f'repos/{REPO}/actions/workflows/314416134/runs': return [delivery()]
+                if path.endswith('/comments'): return []
+                raise AssertionError(path)
+            api.pages.side_effect=pages
+            # Keep this test explicitly on the real workflow-ledger reader even
+            # though ControlTests patches the legacy reader in its own setUp.
+            with patch.object(control, 'copilot_deliveries', wraps=control.copilot_deliveries):
+                result=control.copilot_review(api,REPO,pull())
             self.assertTrue(all(c.kwargs.get('method','GET')=='GET' for c in api.call.call_args_list))
+            self.assertIn(f'repos/{REPO}/actions/workflows/314416134/runs',
+                          [entry.args[0] for entry in api.pages.call_args_list])
+            self.assertNotIn(f'repos/{REPO}/actions/runs?head_sha={HEAD}',
+                             [entry.args[0] for entry in api.pages.call_args_list])
             return result
         self.assertEqual(1,len(control.SOURCE_GENERATED_LOCK_ADMISSIONS));registered=evaluate()
         with patch.object(control,'SOURCE_GENERATED_LOCK_ADMISSIONS',()):unregistered=evaluate()
