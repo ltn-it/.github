@@ -668,6 +668,36 @@ class ControlTests(unittest.TestCase):
         with self.assertRaisesRegex(control.ControlError, 'funding-current-native-generation-required'):
             control.reserve_request(api, REPO, pull(), SOURCE, 10, 1)
 
+    def test_current_native_association_may_settle_before_the_first_funded_effect(self):
+        empty = run() | {'status': 'in_progress', 'pull_requests': []}
+        settled = run() | {'status': 'in_progress'}
+        api = Mock()
+        api.call.side_effect = [empty, empty, settled]
+        # The exact run endpoint has settled while the head inventory still
+        # lags. The final inventory read is nevertheless required to exclude a
+        # newer native generation before accepting the exact current run.
+        api.pages.side_effect = [[empty], [empty]]
+        with patch.object(control.time, 'sleep') as wait:
+            self.assertEqual(10, control.reserve_request(api, REPO, pull(), SOURCE, 10, 1))
+        wait.assert_called_once_with(5)
+        self.assertEqual(2, api.pages.call_count)
+
+    def test_current_native_association_wait_never_accepts_drift_or_hides_a_newer_generation(self):
+        empty = run() | {'status': 'in_progress', 'pull_requests': []}
+        settled = run() | {'status': 'in_progress'}
+        newer = run(11) | {'status': 'in_progress'}
+        api = Mock()
+        api.call.side_effect = [empty, settled]
+        api.pages.side_effect = [[empty], [empty, newer]]
+        with self.assertRaisesRegex(control.ControlError, 'funding-current-native-generation-required'):
+            control.reserve_request(api, REPO, pull(), SOURCE, 10, 1)
+        contradictory = empty | {'pull_requests': [{'number': 4, 'base': {'sha': BASE}, 'head': {'sha': HEAD}}]}
+        api = Mock(); api.call.side_effect = [empty, contradictory]; api.pages.return_value = [empty]
+        with patch.object(control.time, 'sleep') as wait, \
+                self.assertRaisesRegex(control.ControlError, 'association-contradictory'):
+            control.reserve_request(api, REPO, pull(), SOURCE, 10, 1)
+        wait.assert_not_called()
+
     def test_renovate_is_narrow_and_other_renovate_still_requires_review(self):
         value = pull(control.RENOVATE)
         value['head']['ref'] = 'renovate/dependency'

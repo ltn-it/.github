@@ -1086,6 +1086,38 @@ def slot_consumed_before(api, repo, run, attempt):
         require(request_slot_started(api, repo, run, attempt=previous) is not True, "funded-effect-rerun-forbidden")
 
 
+def current_native_owner(api, repo, pull, run):
+    """Wait only for GitHub's exact current-run PR locator to settle.
+
+    The pull-request event, live pull and immutable operation already bind the
+    subject. This additional provider association is still required before a
+    funded effect. GitHub can publish the native run before its ``pull_requests``
+    locator, so retry only an empty locator on the same run/attempt/head. A
+    contradictory locator, terminal run or any other drift remains terminal.
+    """
+    for attempt in range(1, 13):
+        current = api.call(f"repos/{repo}/actions/runs/{run['id']}")
+        require(current.get("id") == run["id"] and native_required(current, repo)
+                and current.get("head_sha") == pull["head"]["sha"]
+                and current.get("run_attempt") == run["run_attempt"]
+                and current.get("status") in {"queued", "in_progress"},
+                "request-current-native-generation-drift")
+        associations = current.get("pull_requests")
+        require(type(associations) is list, "request-native-association-malformed")
+        matches = [owner for owner in associations
+                   if owner.get("number") == pull["number"]
+                   and owner.get("base", {}).get("sha") == pull["base"]["sha"]
+                   and owner.get("head", {}).get("sha") == pull["head"]["sha"]]
+        require(len(matches) <= 1, "request-native-association-ambiguous")
+        if matches:
+            require(len(associations) == 1, "request-native-association-contradictory")
+            return current
+        require(not associations, "request-native-association-contradictory")
+        if attempt < 12:
+            time.sleep(5)
+    raise ControlError("request-native-association-missing")
+
+
 def supplementary_inventory(rows, head):
     require(type(rows) is list and all(type(row) is dict and type(row.get("id")) is int
             and row["id"] > 0 and (head is None or row.get("head_sha") == head) for row in rows),
@@ -1459,6 +1491,21 @@ def reserve_request(api, repo, pull, source_sha, run_id, attempt):
                       and pr.get("base", {}).get("sha") == pull["base"]["sha"]
                       and pr.get("head", {}).get("sha") == pull["head"]["sha"]
                       for pr in r.get("pull_requests", []))]
+    if repo != "ltn-it/ansible-collection-supplementary" and not any(owner["id"] == run_id for owner in owners):
+        current = current_native_owner(api, repo, pull, run)
+        # Refresh the inventory after the exact locator settles so that a newer
+        # genuine native generation cannot be hidden by the wait. Replace the
+        # current row only when the listing still lags the exact endpoint.
+        runs = api.pages(f"repos/{repo}/actions/runs?head_sha={pull['head']['sha']}", "workflow_runs")
+        owners = [r for r in runs if native_required(r, repo)
+                  and any(pr.get("number") == pull["number"]
+                          and pr.get("base", {}).get("sha") == pull["base"]["sha"]
+                          and pr.get("head", {}).get("sha") == pull["head"]["sha"]
+                          for pr in r.get("pull_requests", []))]
+        if not any(owner["id"] == run_id for owner in owners):
+            require(any(candidate.get("id") == run_id and candidate.get("head_sha") == pull["head"]["sha"]
+                        for candidate in runs), "request-native-inventory-missing")
+            owners.append(current)
     require(any(owner["id"] == run_id for owner in owners), "request-native-association-missing")
     require(run_id == max(owner["id"] for owner in owners), "funding-current-native-generation-required")
     for owner in owners if repo != "ltn-it/ansible-collection-supplementary" else []:
