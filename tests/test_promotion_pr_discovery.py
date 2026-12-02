@@ -77,13 +77,15 @@ class PromotionDiscoveryTests(unittest.TestCase):
             {'base': {'sha': FIXTURE['base']}, 'head': {'sha': FIXTURE['head']}},
             {'accepted_sources': ['015233f4dfe0f95a6df0ea8a9e4ef8150dadc19f']})
 
-    def test_successor_policy_retains_both_genuine_previous_sources(self):
+    def test_successor_policy_retains_genuine_previous_sources(self):
         policy = json.loads((Path(__file__).resolve().parents[1] / '.lit/workflow-control.json').read_text())
         result = control.policy_value(policy, 'ltn-it/.github', 'f' * 40)
         for source in ('015233f4dfe0f95a6df0ea8a9e4ef8150dadc19f',
-                       '498ad94e16dc852672c671e89f0c7acc7db57bc3'):
+                       '498ad94e16dc852672c671e89f0c7acc7db57bc3',
+                       '70cdf05075bce7d4df2f109270bf7dc77f15f569',
+                       '87a874093b81d4d1f926abf7e8f7af2602ae270e'):
             self.assertIn(source, result['accepted_sources'])
-        self.assertEqual(30, len(result['accepted_sources']))
+        self.assertEqual(32, len(result['accepted_sources']))
 
     def test_actual_missing_association_consumes_closed_provider_and_all_native_proofs(self):
         api, observed = Provider(), []
