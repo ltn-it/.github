@@ -514,13 +514,31 @@ def associated_delivery(run, pull):
         else:
             if created < opened:
                 return False
-    require(type(run.get("pull_requests")) is list and run["pull_requests"], "native-copilot-pr-association-unavailable")
-    matches = [p for p in run["pull_requests"] if p.get("number") == pull["number"]]
+    associations = native_pull_locators(run, "native-copilot-pr-association-malformed")
+    require(associations, "native-copilot-pr-association-unavailable")
+    matches = [locator for locator in associations if locator[0] == pull["number"]]
     require(len(matches) <= 1, "native-copilot-pr-association-ambiguous")
     if not matches:
         return False
-    return (matches[0].get("head", {}).get("sha") == pull["head"]["sha"]
-            and matches[0].get("base", {}).get("sha") == pull["base"]["sha"])
+    require(len(associations) == 1, "native-copilot-pr-association-ambiguous")
+    return matches[0][1:] == (pull["base"]["sha"], pull["head"]["sha"])
+
+
+def native_pull_locators(run, reason):
+    """Return strict PR locators without allowing malformed rows to disappear."""
+    values = run.get("pull_requests")
+    require(type(values) is list, reason)
+    locators = []
+    for value in values:
+        require(type(value) is dict and type(value.get("number")) is int
+                and value["number"] > 0 and type(value.get("base")) is dict
+                and type(value.get("head")) is dict
+                and type(value["base"].get("sha")) is str
+                and re.fullmatch(r"[0-9a-f]{40}", value["base"]["sha"])
+                and type(value["head"].get("sha")) is str
+                and re.fullmatch(r"[0-9a-f]{40}", value["head"]["sha"]), reason)
+        locators.append((value["number"], value["base"]["sha"], value["head"]["sha"]))
+    return locators
 
 
 def copilot_deliveries(api, repo, pull):
@@ -548,16 +566,21 @@ def copilot_deliveries(api, repo, pull):
     # Validate the workflow ledger's head keys before using them as a filter.
     # A missing or malformed key must not hide an otherwise current delivery
     # and thereby authorize another funded review request.
+    identifiers = []
     for run in runs:
         sha(run.get("head_sha"))
+        run_identifier = run.get("id")
+        require(type(run_identifier) is int and run_identifier > 0,
+                "native-copilot-workflow-run-identity")
+        identifiers.append(run_identifier)
+    require(len(set(identifiers)) == len(identifiers),
+            "native-copilot-workflow-run-duplicate")
     candidates = [run for run in runs if run["head_sha"] == head]
     require(all(type(run.get("id")) is int and run["id"] > 0
                 and run.get("workflow_id") == identifier
                 and run.get("path") == COPILOT_WORKFLOW
                 and run.get("event") == "dynamic" for run in candidates),
             "native-copilot-workflow-run-drift")
-    require(len({run["id"] for run in candidates}) == len(candidates),
-            "native-copilot-workflow-run-duplicate")
     return [run for run in candidates if associated_delivery(run, pull)]
 
 
@@ -1108,12 +1131,9 @@ def current_native_owner(api, repo, pull, run):
                 and current.get("head_sha") == pull["head"]["sha"]
                 and current.get("status") in {"queued", "in_progress"},
                 "request-current-native-generation-drift")
-        associations = current.get("pull_requests")
-        require(type(associations) is list, "request-native-association-malformed")
-        matches = [owner for owner in associations
-                   if owner.get("number") == pull["number"]
-                   and owner.get("base", {}).get("sha") == pull["base"]["sha"]
-                   and owner.get("head", {}).get("sha") == pull["head"]["sha"]]
+        associations = native_pull_locators(current, "request-native-association-malformed")
+        target = (pull["number"], pull["base"]["sha"], pull["head"]["sha"])
+        matches = [owner for owner in associations if owner == target]
         require(len(matches) <= 1, "request-native-association-ambiguous")
         if matches:
             require(len(associations) == 1, "request-native-association-contradictory")
@@ -1460,10 +1480,17 @@ def supplementary_live_funding_bases(api, repo, pull):
 
 
 def reserve_request(api, repo, pull, source_sha, run_id, attempt):
+    target = None
+    if repo != "ltn-it/ansible-collection-supplementary":
+        target = (pull["number"], pull["base"]["sha"], pull["head"]["sha"])
     run = api.call(f"repos/{repo}/actions/runs/{run_id}")
     require(run.get("id") == run_id and native_required(run, repo)
             and run["head_sha"] == pull["head"]["sha"], "request-origin")
     require(run["run_attempt"] == attempt, "request-attempt-drift")
+    if repo != "ltn-it/ansible-collection-supplementary":
+        require(run.get("status") in {"queued", "in_progress"}, "request-origin")
+        direct_locators = native_pull_locators(run, "request-native-association-malformed")
+        require(direct_locators in ([], [target]), "request-native-association-contradictory")
     if repo == "ltn-it/ansible-collection-supplementary" and attempt > 1:
         supplementary_unfunded_common(api, repo, run, pull["head"]["sha"], before_attempt=attempt, source=source_sha)
     recovery = os.environ.get("REVIEW_RECOVERY_PLAN_SHA256", "")
@@ -1492,11 +1519,28 @@ def reserve_request(api, repo, pull, source_sha, run_id, attempt):
         later = supplementary_defer_generation(api, repo, pull, run, rows=runs)
         if later:
             raise SupplementaryDeferred(later)
-    owners = [r for r in runs if native_required(r, repo)
-              and any(pr.get("number") == pull["number"]
-                      and pr.get("base", {}).get("sha") == pull["base"]["sha"]
-                      and pr.get("head", {}).get("sha") == pull["head"]["sha"]
-                      for pr in r.get("pull_requests", []))]
+    native_rows = [candidate for candidate in runs if native_required(candidate, repo)]
+    associations = {}
+    if repo != "ltn-it/ansible-collection-supplementary":
+        identifiers = [candidate.get("id") for candidate in native_rows]
+        require(all(type(identifier) is int and identifier > 0 for identifier in identifiers)
+                and len(set(identifiers)) == len(identifiers),
+                "request-native-inventory-duplicate")
+        associations = {candidate["id"]: native_pull_locators(
+            candidate, "request-native-association-malformed") for candidate in native_rows}
+        if run_id in associations:
+            require(associations[run_id] in ([], [target]),
+                    "request-native-association-contradictory")
+        owners = [candidate for candidate in native_rows if target in associations[candidate["id"]]]
+        require(not any(identifier != run_id and not locators
+                        for identifier, locators in associations.items()),
+                "request-native-association-unresolved")
+    else:
+        owners = [candidate for candidate in native_rows
+                  if any(pr.get("number") == pull["number"]
+                         and pr.get("base", {}).get("sha") == pull["base"]["sha"]
+                         and pr.get("head", {}).get("sha") == pull["head"]["sha"]
+                         for pr in candidate.get("pull_requests", []))]
     if repo != "ltn-it/ansible-collection-supplementary" and not any(owner["id"] == run_id for owner in owners):
         current = current_native_owner(api, repo, pull, run)
         # Refresh the inventory after the exact locator settles so that a newer
@@ -1505,27 +1549,26 @@ def reserve_request(api, repo, pull, source_sha, run_id, attempt):
         runs = api.pages(f"repos/{repo}/actions/runs?head_sha={pull['head']['sha']}", "workflow_runs")
         native_rows = [candidate for candidate in runs
                        if candidate.get("head_sha") == pull["head"]["sha"] and native_required(candidate, repo)]
-        require(len({candidate.get("id") for candidate in native_rows}) == len(native_rows),
+        identifiers = [candidate.get("id") for candidate in native_rows]
+        require(all(type(identifier) is int and identifier > 0 for identifier in identifiers)
+                and len(set(identifiers)) == len(identifiers),
                 "request-native-inventory-duplicate")
+        associations = {candidate["id"]: native_pull_locators(
+            candidate, "request-native-association-malformed") for candidate in native_rows}
         listed = [candidate for candidate in native_rows if candidate.get("id") == run_id]
         require(len(listed) == 1
                 and all(listed[0].get(field) == run.get(field) for field in (
                     "id", "head_sha", "run_attempt", "workflow_id", "workflow_url", "path", "event"))
-                and listed[0].get("status") in {"queued", "in_progress"}
-                and type(listed[0].get("pull_requests")) is list,
+                and listed[0].get("status") in {"queued", "in_progress"},
                 "request-current-native-inventory-drift")
-        unresolved = [candidate for candidate in native_rows
-                      if candidate.get("id") != run_id and candidate.get("pull_requests") == []]
+        current_locators = associations[run_id]
+        require(current_locators in ([], [target]), "request-native-association-contradictory")
+        unresolved = [identifier for identifier, locators in associations.items()
+                      if identifier != run_id and not locators]
         require(not unresolved, "request-native-association-unresolved")
-        require(all(type(candidate.get("pull_requests")) is list for candidate in native_rows),
-                "request-native-association-malformed")
-        owners = [r for r in runs if native_required(r, repo)
-                  and any(pr.get("number") == pull["number"]
-                          and pr.get("base", {}).get("sha") == pull["base"]["sha"]
-                          and pr.get("head", {}).get("sha") == pull["head"]["sha"]
-                          for pr in r.get("pull_requests", []))]
+        owners = [candidate for candidate in native_rows if target in associations[candidate["id"]]]
         if not any(owner["id"] == run_id for owner in owners):
-            require(listed[0]["pull_requests"] == [], "request-native-association-contradictory")
+            require(not current_locators, "request-native-association-contradictory")
             owners.append(current)
     require(any(owner["id"] == run_id for owner in owners), "request-native-association-missing")
     require(run_id == max(owner["id"] for owner in owners), "funding-current-native-generation-required")

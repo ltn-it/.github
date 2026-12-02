@@ -29,6 +29,7 @@ def run(number=10, source=SOURCE):
     return {'id': number, 'run_attempt': 1, 'head_sha': HEAD,
             'path': control.WORKFLOW, 'workflow_id': 77,
             'workflow_url': f'https://api.github.com/repos/{REPO}/actions/required_workflows/77',
+            'status': 'in_progress', 'conclusion': None,
             'pull_requests': [{'number': 3, 'base': {'sha': BASE}, 'head': {'sha': HEAD}}]}
 
 
@@ -176,6 +177,38 @@ class CopilotDeliveryLocatorTests(unittest.TestCase):
         for invalid in (None, '', True, 'not-a-revision', 'g' * 40):
             api = self.api(REPO, value, [delivery(id=21, head_sha=invalid, pull_requests=[])])
             with self.subTest(head_sha=invalid), self.assertRaisesRegex(control.ControlError, 'invalid-revision'):
+                control.copilot_deliveries(api, REPO, value)
+
+    def test_every_workflow_ledger_run_id_is_positive_and_unique_before_head_filtering(self):
+        value = pull()
+        foreign = delivery(id=21, head_sha='f' * 40, pull_requests=[])
+        for rows in ([foreign, foreign | {'head_sha': 'e' * 40}, delivery()],
+                     [foreign | {'id': 0}, delivery()],
+                     [foreign | {'id': True}, delivery()]):
+            api = self.api(REPO, value, rows)
+            with self.subTest(rows=rows), self.assertRaisesRegex(
+                    control.ControlError, 'workflow-run-(duplicate|identity)'):
+                control.copilot_deliveries(api, REPO, value)
+
+    def test_current_head_delivery_rejects_malformed_pr_locators(self):
+        value = pull()
+        malformed = ([{}], [{'number': 3}],
+                     [{'number': 0, 'base': {'sha': BASE}, 'head': {'sha': HEAD}}],
+                     [{'number': 3, 'base': {'sha': 'bad'}, 'head': {'sha': HEAD}}])
+        for locators in malformed:
+            api = self.api(REPO, value, [delivery(pull_requests=locators)])
+            with self.subTest(locators=locators), self.assertRaisesRegex(
+                    control.ControlError, 'pr-association-malformed'):
+                control.copilot_deliveries(api, REPO, value)
+
+    def test_current_head_delivery_rejects_duplicate_or_mixed_pr_locators(self):
+        value = pull()
+        exact = delivery()["pull_requests"][0]
+        foreign = {'number': 4, 'base': {'sha': BASE}, 'head': {'sha': HEAD}}
+        for locators in ([exact, exact], [exact, foreign]):
+            api = self.api(REPO, value, [delivery(pull_requests=locators)])
+            with self.subTest(locators=locators), self.assertRaisesRegex(
+                    control.ControlError, 'pr-association-ambiguous'):
                 control.copilot_deliveries(api, REPO, value)
 
     def test_c45_existing_reviews_bind_without_another_request(self):
@@ -715,6 +748,38 @@ class ControlTests(unittest.TestCase):
             api.pages.side_effect = [[empty], [changed]]
             with self.subTest(drift=drift), self.assertRaisesRegex(
                     control.ControlError, 'current-native-inventory-drift'):
+                control.reserve_request(api, REPO, pull(), SOURCE, 10, 1)
+
+    def test_initial_native_inventory_rejects_unresolved_or_ambiguous_locators(self):
+        current = run()
+        unresolved = run(11) | {'pull_requests': []}
+        api = Mock(); api.call.return_value = current; api.pages.return_value = [current, unresolved]
+        with self.assertRaisesRegex(control.ControlError, 'association-unresolved'):
+            control.reserve_request(api, REPO, pull(), SOURCE, 10, 1)
+
+        foreign = {'number': 4, 'base': {'sha': BASE}, 'head': {'sha': HEAD}}
+        for locators in ([current['pull_requests'][0], current['pull_requests'][0]],
+                         [current['pull_requests'][0], foreign]):
+            mixed = current | {'pull_requests': locators}
+            api = Mock(); api.call.return_value = mixed; api.pages.return_value = [mixed]
+            with self.subTest(locators=locators), self.assertRaisesRegex(
+                    control.ControlError, 'association-contradictory'):
+                control.reserve_request(api, REPO, pull(), SOURCE, 10, 1)
+
+        for locators in ([{}], [{'number': 3}],
+                         [{'number': 3, 'base': {'sha': BASE}, 'head': {}}]):
+            malformed = run(11) | {'pull_requests': locators}
+            api = Mock(); api.call.return_value = current; api.pages.return_value = [current, malformed]
+            with self.subTest(locators=locators), self.assertRaisesRegex(
+                    control.ControlError, 'association-malformed'):
+                control.reserve_request(api, REPO, pull(), SOURCE, 10, 1)
+
+    def test_direct_current_run_rejects_contradictory_locator_or_terminal_state(self):
+        foreign = {'number': 4, 'base': {'sha': BASE}, 'head': {'sha': HEAD}}
+        for direct in (run() | {'pull_requests': [foreign]},
+                       run() | {'status': 'completed', 'conclusion': 'success'}):
+            api = Mock(); api.call.return_value = direct; api.pages.return_value = [run()]
+            with self.subTest(direct=direct), self.assertRaises(control.ControlError):
                 control.reserve_request(api, REPO, pull(), SOURCE, 10, 1)
 
     def test_renovate_is_narrow_and_other_renovate_still_requires_review(self):
@@ -2040,8 +2105,15 @@ class SourceLiteralRegistryTests(unittest.TestCase):
                 if path.endswith('/comments'): return []
                 raise AssertionError(path)
             api.pages.side_effect=pages
-            result=control.copilot_review(api,REPO,pull())
+            # Keep this test explicitly on the real workflow-ledger reader even
+            # though ControlTests patches the legacy reader in its own setUp.
+            with patch.object(control, 'copilot_deliveries', wraps=control.copilot_deliveries):
+                result=control.copilot_review(api,REPO,pull())
             self.assertTrue(all(c.kwargs.get('method','GET')=='GET' for c in api.call.call_args_list))
+            self.assertIn(f'repos/{REPO}/actions/workflows/314416134/runs',
+                          [entry.args[0] for entry in api.pages.call_args_list])
+            self.assertNotIn(f'repos/{REPO}/actions/runs?head_sha={HEAD}',
+                             [entry.args[0] for entry in api.pages.call_args_list])
             return result
         self.assertEqual(1,len(control.SOURCE_GENERATED_LOCK_ADMISSIONS));registered=evaluate()
         with patch.object(control,'SOURCE_GENERATED_LOCK_ADMISSIONS',()):unregistered=evaluate()
