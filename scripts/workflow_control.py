@@ -1859,7 +1859,7 @@ def promotion_ingress(api, repo, pull, config):
     result = {"base": base, "head": head, "integration_tree": tree,
               "diff_sha256": hashlib.sha256(payload).hexdigest(), "ingress": proof.items}
     if restoration is not None:
-        result["validation_477_restoration"] = restoration
+        result[f"validation_{restoration['pull']}_restoration"] = restoration
     if bootstrap is not None:
         result["pre_admission_metadata_baseline"] = {
             "main": bootstrap["main"], "develop": bootstrap["develop"],

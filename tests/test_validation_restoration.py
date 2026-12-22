@@ -73,6 +73,57 @@ class RestorationTests(unittest.TestCase):
             return args[-2]
         raise AssertionError(command)
 
+    def test_broker_cancellation_restoration_requires_two_exact_reviewed_integrations(self):
+        previous = rule.BROKER_CANCEL_PREVIOUS
+        original = rule.BROKER_CANCEL_ORIGINAL
+        feature = rule.BROKER_CANCEL_FEATURE
+        failed_run = rule.BROKER_CANCEL_FAILED_RUN
+        failed_job = rule.BROKER_CANCEL_FAILED_JOB
+        rollback, reapplied = self.merges[1:]
+        inverse_head = "6" * 40
+        replacement_head = self.heads[2]
+        self.merges[0] = original
+        self.promotion["base"]["sha"] = rule.BROKER_CANCEL_MAIN
+        self.trees.update({previous: "1" * 40, original: "2" * 40, feature: "2" * 40,
+                           inverse_head: "1" * 40})
+        self.parents.update({original: (previous, feature), rollback: (original, inverse_head)})
+        original_pull, inverse, replacement = self.pulls
+        original_pull.update(number=585, id=5981821951, merge_commit_sha=original,
+                             merged_at="2026-12-22T17:17:07Z")
+        original_pull["base"]["sha"] = previous
+        original_pull["head"]["sha"] = feature
+        inverse.update(number=586, merged_at="2026-12-22T17:25:01Z")
+        inverse["base"]["sha"] = original
+        inverse["head"]["sha"] = inverse_head
+        replacement.update(number=587, merged_at="2026-12-22T17:30:01Z")
+        replacement["head"]["sha"] = replacement_head
+        self.api_data["pulls/586"] = inverse
+        self.api_data["pulls/587"] = replacement
+        self.rows[0]["pull"] = 586
+        self.rows[0]["control"]["head"] = inverse_head
+        self.rows[1]["pull"] = 587
+        self.api_data["actions/jobs/201"]["head_sha"] = inverse_head
+        self.api_data[f"actions/runs/{failed_run}"] = {
+            **self.api_data[f"actions/runs/{rule.FAILED_RUN}"], "id": failed_run, "head_sha": feature,
+        }
+        self.api_data[f"actions/jobs/{failed_job}"] = {
+            **self.api_data[f"actions/jobs/{rule.FAILED_JOB}"], "id": failed_job,
+            "run_id": failed_run, "head_sha": feature, "completed_at": "2026-12-22T17:17:16Z",
+        }
+        self.assertTrue(rule.applies(rule.REPOSITORY, self.promotion, original))
+        proof = self.verify()
+        self.assertEqual((585, "failure", failed_run, 586, 587),
+                         (proof["pull"], proof["conclusion"], proof["run"],
+                          proof["rollback"]["pull"], proof["reapplication"]["pull"]))
+        for obj, change in (
+            (self.api_data["actions/jobs/201"], {"completed_at": inverse["merged_at"]}),
+            (self.api_data["actions/jobs/202"], {"conclusion": "failure"}),
+            (self.trees, {replacement_head: "7" * 40}),
+            (self.api_data[f"actions/jobs/{failed_job}"], {"run_attempt": 2}),
+            (self.promotion["base"], {"sha": rule.MAIN}),
+        ):
+            with patch.dict(obj, change), self.assertRaises(control.ControlError):
+                self.verify()
     def verify(self):
         return rule.verify(self.api, self.promotion, None, self.merges, self.pulls[0], self.rows)
 
