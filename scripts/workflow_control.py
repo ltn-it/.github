@@ -199,6 +199,20 @@ class API:
         require(len(payload) <= MAX_OPERATION_BYTES, "native-log-size")
         return payload.decode("utf-8")
 
+    def native_run_log_archive(self, repo, run, attempt):
+        require(re.fullmatch(r"ltn-it/[A-Za-z0-9_.-]+", repo)
+                and type(run) is int and run > 0 and type(attempt) is int and attempt > 0,
+                "native-archive-locator")
+        with tempfile.TemporaryFile() as stream:
+            path = f"repos/{repo}/actions/runs/{run}/attempts/{attempt}/logs"
+            result = subprocess.run(["gh", "api", path], stdout=stream, stderr=subprocess.PIPE,
+                                    timeout=60, check=False)
+            require(result.returncode == 0, "native-archive-unavailable")
+            stream.seek(0)
+            payload = stream.read(8_000_001)
+        require(0 < len(payload) <= 8_000_000, "native-archive-size")
+        return payload
+
 
 def source_identity(job, expected_path=WORKFLOW):
     require(job.get("workflow_repository") == SOURCE, "untrusted-source-repository")
@@ -268,6 +282,9 @@ def policy(api, repo, base, source_sha, *, pull=None):
     if value is None:
         from workflow_validation_transition import policy as validation_policy
         value = validation_policy(api, repo, base, source_sha, pull)
+    if value is None:
+        from workflow_website_transition import policy as website_policy
+        value = website_policy(api, repo, base, source_sha, pull)
     if value is None:
         value = json.loads(api.file(repo, ".lit/workflow-control.json", base))
     # A namespace repair must still judge the installed protected base before
@@ -472,6 +489,9 @@ def check_quality(api, repo, pull, config):
 
 
 def validate_signal(api, repo, pull):
+    from workflow_website_transition import evidence, initial_subject
+    if initial_subject(repo, pull.get("base", {}).get("sha"), pull):
+        return evidence(api, repo, pull, additional_quality=True)
     path = ".github/workflows/review-events.yml"
     trusted = (Path(__file__).resolve().parents[1] / path).read_bytes()
     require(api.file(repo, path, pull["head"]["sha"]) == trusted, "candidate-review-signal-missing-or-modified")
@@ -1100,6 +1120,56 @@ def copilot_review(api, repo, pull):
             result["generated_artifact_coverage"] = generated_lock_coverage(
                 api, repo, pull, descriptor, frame["unreviewed_files"])
     return result
+
+
+def current_copilot_review(api, repo, pull):
+    from workflow_website_transition import retained_review
+    return retained_review(repo, pull, copilot_review(api, repo, pull))
+
+
+def copilot_request_owner(api, repo, pull):
+    # The first config-adoption base still executes the old protected request
+    # job for litroc. Common must wait for that one writer's genuine delivery.
+    # That old job cannot fund litdeg; Common remains its sole request writer.
+    from workflow_website_transition import OWNER, adoption_subject
+    if identity(pull.get("user", {})) == OWNER and adoption_subject(
+            api, repo, pull.get("base", {}).get("sha"), pull):
+        return "legacy"
+    return "common"
+
+
+def copilot_review_evidence(api, repo, pull, config):
+    from workflow_website_transition import (
+        adoption_subject,
+        attach_evidence,
+        initial_subject,
+        wait_quality,
+    )
+    transition = initial_subject(repo, pull.get("base", {}).get("sha"), pull) or adoption_subject(
+        api, repo, pull.get("base", {}).get("sha"), pull)
+    expected = binding(pull)
+    deadline = time.monotonic() + 2400 if transition else None
+    review = current_copilot_review(api, repo, pull)
+    for _ in range(160 if transition else 80):
+        if transition:
+            require(time.monotonic() < deadline, "website-readiness-deadline")
+        live_pull(api, repo, pull["number"], expected)
+        review = current_copilot_review(api, repo, pull)
+        if review:
+            break
+        if transition:
+            deliveries = copilot_deliveries(api, repo, pull)
+            require(not any(run.get("status") == "completed" and run.get("conclusion") != "success"
+                            for run in deliveries), "native-copilot-delivery-failed-no-automatic-retry")
+        time.sleep(15 if not transition else min(15, max(0, deadline - time.monotonic())))
+    require(review is not None, "current-copilot-review-missing")
+    if transition:
+        remaining = deadline - time.monotonic()
+        require(remaining > 0, "website-readiness-deadline")
+        wait_quality(api, repo, pull, config, seconds=remaining)
+        review = current_copilot_review(api, repo, pull)
+        require(review is not None, "current-copilot-review-missing")
+    return attach_evidence(api, repo, pull, review)
 
 
 def copilot_delivery_pending(api, repo, pull):
@@ -1940,11 +2010,12 @@ def distribution_evidence(api, repo, pull, config):
     return {"source_run": run["id"], "source_sha": receipt["source_sha"], "manifest_sha256": digest(manifest)}
 
 
-def verify_existing_route(api, repo, pull, config, route):
+def verify_existing_route(api, repo, pull, config, route, *, signal=None):
     if route == "copilot":
-        result = copilot_review(api, repo, pull)
+        result = current_copilot_review(api, repo, pull)
         require(result is not None, "current-copilot-review-missing")
-        return result
+        from workflow_website_transition import attach_evidence
+        return attach_evidence(api, repo, pull, result, initial_proof=signal)
     if route == "renovate":
         return check_renovate(api, repo, pull)
     if route == "promotion":
@@ -2056,8 +2127,9 @@ def main():
         else:
             output("approval_needed", "false")
         request_needed = False
-        if route == "copilot" and identity(pull["user"]) in FUNDED_COPILOT_AUTHORS and copilot_review(api, repo, pull) is None:
-            request_needed = not copilot_delivery_pending(api, repo, pull)
+        if route == "copilot" and identity(pull["user"]) in FUNDED_COPILOT_AUTHORS and current_copilot_review(api, repo, pull) is None:
+            request_needed = (copilot_request_owner(api, repo, pull) == "common"
+                              and not copilot_delivery_pending(api, repo, pull))
             if request_needed:
                 import workflow_funding
                 require(workflow_funding.finalized(api, repo, pull, native, event), "head-not-finalized-for-funded-review")
@@ -2073,14 +2145,15 @@ def main():
         return
     if args.operation == "request-copilot":
         require(route == "copilot" and identity(pull["user"]) in FUNDED_COPILOT_AUTHORS, "funded-author-not-allowed")
-        require(copilot_review(api, repo, pull) is None, "current-head-already-reviewed")
+        require(copilot_request_owner(api, repo, pull) == "common", "website-adoption-legacy-request-owner")
+        require(current_copilot_review(api, repo, pull) is None, "current-head-already-reviewed")
         if copilot_delivery_pending(api, repo, pull):
             return
         import workflow_funding
         require(workflow_funding.finalized(api, repo, pull, native, event), "head-not-finalized-for-funded-review")
         if not reserve_or_defer(api, repo, pull, source_sha, native, operation, "Request current Copilot review"):
             return
-        if copilot_review(api, repo, pull) is not None:
+        if current_copilot_review(api, repo, pull) is not None:
             return
         if copilot_delivery_pending(api, repo, pull):
             return
@@ -2129,14 +2202,7 @@ def main():
         require(route != "codex", "codex-job-required")
         review = None
         if route == "copilot":
-            review = copilot_review(api, repo, pull)
-            for _ in range(80):
-                live_pull(api, repo, number, expected)
-                review = copilot_review(api, repo, pull)
-                if review:
-                    break
-                time.sleep(15)
-            require(review is not None, "current-copilot-review-missing")
+            review = copilot_review_evidence(api, repo, pull, config)
         elif route == "renovate":
             review = check_renovate(api, repo, pull)
         elif route == "promotion":
@@ -2188,9 +2254,9 @@ def main():
                 raise
             time.sleep(15)
     current = live_pull(api, repo, number, expected)
-    validate_signal(api, repo, current)
+    signal = validate_signal(api, repo, current)
     conversation_guard = native_conversation_guard(api, repo, current)
-    evidence = verify_existing_route(api, repo, current, config, route)
+    evidence = verify_existing_route(api, repo, current, config, route, signal=signal)
     if route == "copilot":
         complete_generated_lock_quality(evidence, config, quality_proof, current)
     live_pull(api, repo, number, expected)

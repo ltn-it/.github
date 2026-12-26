@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "repository": "ltn-it/website",
+  "repository_id": 1182126063,
+  "branch": "develop",
+  "initial": {
+    "number": 691,
+    "base": "75019c1b35bfd551d1e8cbbe63025adedf7b8bdb",
+    "head": "06de5f2b27cfd89e8aeb885fc9e600cb78b7a4bc"
+  },
+  "runtime": {
+    "repository": "ltn-it/shared-assets-lit",
+    "revision": "69d90fcdd8d435cb1eec7c3e4f85a6bce028ceb1",
+    "files": {
+      "scripts/website-main-review.py": "709c5631059c4d3fa03fe2257aa915debc584fa8e998ba0023ec287659761038",
+      "scripts/website-namespace-bootstrap.py": "8843940eb131d8b847e7858634ce6f4242657badf904c17a372a199faf0033bd",
+      "scripts/website-native-review.py": "1c52cbf98d94c949600fc14fe094d8b8731853211ad059858f38e3025b220949",
+      "scripts/website691_continuation.py": "61716b7c2249416adf628e1f9e0ab0016e507942bf9b6a1bb1fcc217fc27bec8"
+    }
+  },
+  "normal": {
+    "quality": [
+      {"workflow": ".github/workflows/repository-quality.yml", "job": "repository / quality"},
+      {"workflow": ".github/workflows/astro-foundation.yml", "job": "astro / check and build"},
+      {"workflow": ".github/workflows/website-delivery.yml", "job": "delivery / full quality and immutable artifact"}
+    ],
+    "signal": ".github/workflows/review-events.yml",
+    "receiver": ".github/workflows/delivery-operations.yml"
+  }
+}
