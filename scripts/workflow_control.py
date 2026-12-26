@@ -2136,8 +2136,13 @@ def reserve_or_defer(api, repo, pull, source, native, operation, step):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("classify", "review", "finalize", "funding-generation", "request-copilot", "prepare-codex", "reserve-codex", "verify-codex"))
+    parser.add_argument("operation", choices=("classify", "review", "finalize", "funding-generation", "request-copilot", "prepare-codex", "reserve-codex", "verify-codex", "website-history-access"))
     args = parser.parse_args()
+    if args.operation == "website-history-access":
+        from workflow_website_transition import preflight_edit_history
+
+        preflight_edit_history()
+        return
     api = API()
     repo = os.environ["GITHUB_REPOSITORY"]
     require(re.fullmatch(r"ltn-it/[A-Za-z0-9_.-]+", repo), "consumer-repository")

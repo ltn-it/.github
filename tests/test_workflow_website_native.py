@@ -1,7 +1,9 @@
 """Private runtime boundaries; synthetic fixtures cannot activate a native rule."""
 
+import contextlib
 import copy
 import hashlib
+import io
 import json
 import os
 import subprocess
@@ -136,7 +138,7 @@ class PrivateRuntime(unittest.TestCase):
         required = jobs["required"]
         self.assertEqual(review["permissions"]["pull-requests"], "write")
         self.assertEqual(required.get("permissions", workflow["permissions"]),
-                         {"contents": "read", "actions": "read", "checks": "read", "pull-requests": "read"})
+                         {"contents": "read", "actions": "read", "checks": "read", "pull-requests": "read", "issues": "read"})
         review_steps = {step.get("id", step["name"]): step for step in review["steps"]}
         final_steps = {step.get("id", step["name"]): step for step in required["steps"]}
         consumer = review_steps["website-consumer"]
@@ -147,7 +149,7 @@ class PrivateRuntime(unittest.TestCase):
             self.assertIn(expected, consumer["if"])
         self.assertEqual(consumer["with"], {"client-id": source["with"]["client-id"],
                          "private-key": source["with"]["private-key"], "owner": "ltn-it", "repositories": "website",
-                         **{f"permission-{scope}": "read" for scope in ("actions", "checks", "contents", "pull-requests")}})
+                         **{f"permission-{scope}": "read" for scope in ("actions", "checks", "contents", "pull-requests", "issues")}})
         for steps in (review_steps, final_steps):
             self.assertEqual(steps["website-source"]["with"],
                              {"client-id": source["with"]["client-id"], "private-key": source["with"]["private-key"],
@@ -160,6 +162,15 @@ class PrivateRuntime(unittest.TestCase):
             self.assertEqual(step["env"]["WEBSITE_CONSUMER_READ_TOKEN"], expected)
             self.assertEqual(step["env"]["GH_TOKEN"], "${{ github.token }}")
             self.assertEqual(step["env"]["WEBSITE_SOURCE_READ_TOKEN"], "${{ steps.website-source.outputs.token }}")
+            preflight = next(item for item in steps.values()
+                             if item.get("run") == "python3 -B scripts/workflow_control.py website-history-access")
+            self.assertEqual(preflight["if"], consumer["if"])
+            self.assertEqual(preflight["env"], {"WEBSITE_CONSUMER_READ_TOKEN": expected})
+            self.assertLess(list(steps.values()).index(preflight), list(steps.values()).index(step))
+        review_order = review["steps"]
+        consumer_index = review_order.index(consumer)
+        self.assertEqual(review_order[consumer_index + 1]["run"],
+                         "python3 -B scripts/workflow_control.py website-history-access")
 
     def test_substituted_source_never_executes(self):
         with (mock.patch.object(website, "descriptor", return_value=descriptor()),
@@ -210,6 +221,111 @@ class PrivateRuntime(unittest.TestCase):
         with mock.patch.object(website, "evidence", side_effect=AssertionError("must reuse actual signal")):
             result = website.attach_evidence(API(), website.REPOSITORY, subject(), review, initial_proof=native_result())
             self.assertEqual(result["website691_continuation"], native_result())
+
+
+class HistoryAccess(unittest.TestCase):
+    @staticmethod
+    def reply(count=1):
+        return {"data": {"repository": {"databaseId": website.REPOSITORY_ID, "pullRequest": {
+            "number": 691, "baseRefOid": website.BASE, "headRefOid": website.HEAD,
+            "userContentEdits": {"totalCount": count, "pageInfo": {"hasNextPage": count > 1, "endCursor": "cursor"},
+                                 "nodes": [{"editedAt": "2026-12-26T01:00:00Z", "deletedAt": None}] if count else []}}}}}
+
+    def execute(self, reply, *, status=0, environment=None, event=None, side_effect=None, cli=False, no_request=False):
+        with tempfile.TemporaryDirectory() as temporary, contextlib.chdir(temporary):
+            path = Path(temporary) / "event.json"
+            path.write_text(json.dumps({"pull_request": subject()} if event is None else event))
+            env = {"GITHUB_REPOSITORY": website.REPOSITORY, "GITHUB_REPOSITORY_ID": str(website.REPOSITORY_ID),
+                   "GITHUB_EVENT_NAME": "pull_request", "GITHUB_EVENT_PATH": str(path),
+                   "WEBSITE_CONSUMER_READ_TOKEN": "consumer-fixture", "GH_TOKEN": "funding-fixture",
+                   "GITHUB_TOKEN": "alternative-fixture", "WEBSITE_SOURCE_READ_TOKEN": "source-fixture",
+                   "GH_HOST": "foreign.invalid"}
+            env.update(environment or {})
+            raw = reply if type(reply) is bytes else json.dumps(reply).encode()
+            result = subprocess.CompletedProcess([], status, raw, b"PRIVATE_RESPONSE_OR_CREDENTIAL")
+            stdout = io.StringIO()
+            with (mock.patch.dict(os.environ, env), contextlib.redirect_stdout(stdout),
+                  mock.patch.object(website.subprocess, "run", return_value=result, side_effect=side_effect) as run,
+                  mock.patch.object(website, "descriptor", side_effect=AssertionError("no Source acquisition")),
+                  mock.patch.object(control, "API", side_effect=AssertionError("no funding/native acceptance API")),
+                  mock.patch.object(website, "wait_quality", side_effect=AssertionError("no quality wait")),
+                  mock.patch.object(sys, "argv", ["control", "website-history-access"])):
+                try:
+                    returned = control.main() if cli else website.preflight_edit_history()
+                finally:
+                    for output in ("control-proof.json", "control-operation.json", "control-review.json"):
+                        self.assertFalse(Path(output).exists())
+                    self.assertNotIn("PRIVATE_RESPONSE_OR_CREDENTIAL", stdout.getvalue())
+                    if no_request:
+                        run.assert_not_called()
+                self.assertIsNone(returned)
+                self.assertEqual(run.call_args.kwargs["env"]["GH_TOKEN"], "consumer-fixture")
+                for name in ("GITHUB_TOKEN", "WEBSITE_SOURCE_READ_TOKEN", "WEBSITE_CONSUMER_READ_TOKEN"):
+                    self.assertNotIn(name, run.call_args.kwargs["env"])
+                self.assertEqual(os.environ["GH_TOKEN"], "funding-fixture")
+                command = run.call_args.args[0]
+                self.assertEqual(command[:8], ["gh", "api", "--hostname", "github.com", "graphql", "--method", "POST", "-f"])
+                query = command[8]
+                self.assertIn('repository(owner:"ltn-it",name:"website")', query)
+                self.assertIn("pullRequest(number:691)", query)
+                self.assertIn("userContentEdits(first:1)", query)
+                self.assertIn("nodes { editedAt deletedAt }", query)
+                self.assertNotIn("mutation", query)
+                for token in ("consumer-fixture", "funding-fixture", "source-fixture", "alternative-fixture"):
+                    self.assertNotIn(token, " ".join(command))
+                self.assertEqual(run.call_args.kwargs["timeout"], 60)
+                return stdout.getvalue()
+
+    def test_exact_field_access_has_no_acceptance_source_funding_or_quality_wait(self):
+        for count in (0, 1, 2):
+            with self.subTest(count=count):
+                self.assertIn("no acceptance or proof generated", self.execute(self.reply(count), cli=True))
+
+    def test_typed_permission_errors_and_other_unavailability_are_safe(self):
+        for errors, expected in (([{"type": "FORBIDDEN"}], "permission"),
+                                  ([{"extensions": {"code": "UNAUTHENTICATED"}}], "permission"),
+                                  ([{"type": "NOT_FOUND"}], "unavailable"),
+                                  ([{"type": ["FORBIDDEN"]}], "unavailable"),
+                                  ([{"type": "UNKNOWN", "message": "FORBIDDEN PRIVATE_RESPONSE_OR_CREDENTIAL"}], "unavailable")):
+            with self.subTest(errors=errors), self.assertRaisesRegex(control.ControlError, "website-history-access-" + expected) as error:
+                self.execute({"data": None, "errors": errors}, status=1)
+            self.assertNotIn("PRIVATE_RESPONSE_OR_CREDENTIAL", str(error.exception))
+        for effect in (OSError("PRIVATE_RESPONSE_OR_CREDENTIAL"),
+                       subprocess.TimeoutExpired("PRIVATE_RESPONSE_OR_CREDENTIAL", 60)):
+            with self.subTest(effect=type(effect)), self.assertRaisesRegex(control.ControlError, "access-unavailable") as error:
+                self.execute(self.reply(), side_effect=effect)
+            self.assertNotIn("PRIVATE_RESPONSE_OR_CREDENTIAL", str(error.exception))
+
+    def test_partial_wrong_subject_oversized_and_malformed_responses_never_count_as_access(self):
+        changes = (lambda d: d.update(data=None), lambda d: d.update(errors=None),
+                   lambda d: d["data"]["repository"].update(databaseId=1),
+                   lambda d: d["data"]["repository"]["pullRequest"].update(number=692),
+                   lambda d: d["data"]["repository"]["pullRequest"].update(baseRefOid="a" * 40),
+                   lambda d: d["data"]["repository"]["pullRequest"].update(headRefOid="a" * 40),
+                   lambda d: d["data"]["repository"]["pullRequest"].update(userContentEdits=None),
+                   lambda d: d["data"]["repository"]["pullRequest"]["userContentEdits"].update(nodes=[None]),
+                   lambda d: d["data"]["repository"]["pullRequest"]["userContentEdits"].update(nodes=[]),
+                   lambda d: d["data"]["repository"]["pullRequest"]["userContentEdits"].update(totalCount=True),
+                   lambda d: d["data"]["repository"]["pullRequest"]["userContentEdits"].update(pageInfo=None))
+        for change in changes:
+            value = self.reply()
+            change(value)
+            with self.subTest(change=change), self.assertRaisesRegex(control.ControlError, "access-unavailable"):
+                self.execute(value)
+        for raw in (b"", b"not JSON PRIVATE_RESPONSE_OR_CREDENTIAL", b"x" * 65537, b"[]"):
+            with self.subTest(size=len(raw)), self.assertRaisesRegex(control.ControlError, "access-unavailable"):
+                self.execute(raw)
+
+    def test_missing_consumer_or_wrong_event_never_uses_an_alternative_bearer(self):
+        for env, expected in (({"WEBSITE_CONSUMER_READ_TOKEN": ""}, "consumer-read-token-missing"),
+                              ({"GITHUB_REPOSITORY": "ltn-it/other"}, "history-access-subject"),
+                              ({"GITHUB_REPOSITORY_ID": "1"}, "history-access-subject"),
+                              ({"GITHUB_EVENT_NAME": "workflow_dispatch"}, "history-access-subject")):
+            with self.subTest(env=env), self.assertRaisesRegex(control.ControlError, expected):
+                self.execute(self.reply(), environment=env, no_request=True)
+        for pull in ({}, dict(subject(), number=692), dict(subject(), base=None)):
+            with self.subTest(pull=pull), self.assertRaisesRegex(control.ControlError, "history-access-subject"):
+                self.execute(self.reply(), event={"pull_request": pull}, no_request=True)
 
 
 class AdoptionPolicy(unittest.TestCase):
