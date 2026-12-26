@@ -155,11 +155,76 @@ class SourceRead(API):
         return json.loads(response.stdout)
 
 
+def consumer_environment():
+    token = os.environ.get("WEBSITE_CONSUMER_READ_TOKEN")
+    require(bool(token), "website-consumer-read-token-missing")
+    environment = dict(os.environ, GH_TOKEN=token)
+    for name in ("GITHUB_TOKEN", "WEBSITE_SOURCE_READ_TOKEN", "WEBSITE_CONSUMER_READ_TOKEN"):
+        environment.pop(name, None)
+    return environment
+
+
+def preflight_edit_history():
+    """Probe one fixed private field; no acceptance, Source load or history shortcut."""
+    environment = consumer_environment()
+    require(os.environ.get("GITHUB_REPOSITORY") == REPOSITORY
+            and os.environ.get("GITHUB_REPOSITORY_ID") == str(REPOSITORY_ID)
+            and os.environ.get("GITHUB_EVENT_NAME") == "pull_request", "website-history-access-subject")
+    try:
+        event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
+    except (OSError, KeyError, ValueError) as error:
+        raise ControlError("website-history-access-subject") from error
+    pull = event.get("pull_request") if type(event) is dict else None
+    require(type(pull) is dict and pull.get("number") == 691
+            and type(pull.get("base")) is dict and pull["base"].get("sha") == BASE
+            and type(pull.get("head")) is dict and pull["head"].get("sha") == HEAD,
+            "website-history-access-subject")
+    query = ('query { repository(owner:"ltn-it",name:"website") { databaseId '
+             'pullRequest(number:691) { number baseRefOid headRefOid '
+             'userContentEdits(first:1) { totalCount pageInfo { hasNextPage endCursor } '
+             'nodes { editedAt deletedAt } } } } }')
+    try:
+        response = subprocess.run(["gh", "api", "--hostname", "github.com", "graphql", "--method", "POST", "-f", "query=" + query],
+                                  env=environment, capture_output=True, timeout=60, check=False)
+        require(type(response.stdout) is bytes and 0 < len(response.stdout) <= 65_536,
+                "website-history-access-unavailable")
+        value = json.loads(response.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise ControlError("website-history-access-unavailable") from error
+    require(type(value) is dict, "website-history-access-unavailable")
+    errors = value.get("errors", [])
+    require(type(errors) is list, "website-history-access-unavailable")
+    if errors:
+        permission = {"FORBIDDEN", "UNAUTHORIZED", "UNAUTHENTICATED"}
+        require(not any(type(error) is dict and (type(error.get("type")) is str and error["type"] in permission
+                        or type(error.get("extensions")) is dict
+                        and type(error["extensions"].get("code")) is str and error["extensions"]["code"] in permission)
+                        for error in errors), "website-history-access-permission")
+        raise ControlError("website-history-access-unavailable")
+    require(response.returncode == 0, "website-history-access-unavailable")
+    data = value.get("data")
+    repository = data.get("repository") if type(data) is dict else None
+    pull = repository.get("pullRequest") if type(repository) is dict else None
+    require(type(repository) is dict and repository.get("databaseId") == REPOSITORY_ID
+            and type(pull) is dict and pull.get("number") == 691
+            and pull.get("baseRefOid") == BASE and pull.get("headRefOid") == HEAD,
+            "website-history-access-unavailable")
+    history = pull.get("userContentEdits")
+    require(type(history) is dict and type(history.get("totalCount")) is int and history["totalCount"] >= 0
+            and type(history.get("nodes")) is list
+            and len(history["nodes"]) == min(1, history["totalCount"])
+            and all(type(node) is dict and type(node.get("editedAt")) is str
+                    and (node.get("deletedAt") is None or type(node["deletedAt"]) is str) for node in history["nodes"])
+            and type(history.get("pageInfo")) is dict
+            and history["pageInfo"].get("hasNextPage") is (history["totalCount"] > 1),
+            "website-history-access-unavailable")
+    print("Fixed Website edit-history field readable; no acceptance or proof generated.")
+
+
 def evidence(api, repo, pull, *, additional_quality):
     if not initial_subject(repo, pull.get("base", {}).get("sha"), pull):
         return None
-    consumer_token = os.environ.get("WEBSITE_CONSUMER_READ_TOKEN")
-    require(bool(consumer_token), "website-consumer-read-token-missing")
+    environment = consumer_environment()
     policy(api, repo, BASE, None, pull)
     value = descriptor()
     source = value["runtime"]
@@ -185,9 +250,6 @@ def evidence(api, repo, pull, *, additional_quality):
             command.append("--additional-quality")
         # The provider issues this bearer with read-only Website permissions.
         # Never inherit the host funding/source bearers into this process boundary.
-        environment = dict(os.environ, GH_TOKEN=consumer_token)
-        for name in ("GITHUB_TOKEN", "WEBSITE_SOURCE_READ_TOKEN", "WEBSITE_CONSUMER_READ_TOKEN"):
-            environment.pop(name, None)
         result = subprocess.run(command, env=environment, capture_output=True, timeout=600, check=False)
         require(result.returncode == 0 and 0 < len(result.stdout) <= 100_000,
                 "website-private-native-continuation-unavailable")

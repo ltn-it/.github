@@ -169,10 +169,19 @@ jobs:
           private-key: ${{ secrets.RELEASE_AUTOMATION_APP_PRIVATE_KEY }}
           owner: ltn-it
           repositories: website
+          permission-issues: read
           permission-actions: read
           permission-checks: read
           permission-contents: read
           permission-pull-requests: read
+      - name: Probe fixed Website edit-history access without acceptance
+        if: >-
+          github.repository_id == '1182126063' && github.event.pull_request.number == 691 &&
+          github.event.pull_request.base.sha == '75019c1b35bfd551d1e8cbbe63025adedf7b8bdb' &&
+          github.event.pull_request.head.sha == '06de5f2b27cfd89e8aeb885fc9e600cb78b7a4bc'
+        env:
+          WEBSITE_CONSUMER_READ_TOKEN: ${{ steps.website-consumer.outputs.token }}
+        run: python3 -B scripts/workflow_control.py website-history-access
       - name: Verify applicable native review or governed exemption
         if: steps.classify.outputs.route != 'codex' && steps.generation.outputs.deferred != 'true' && steps.request.outputs.deferred != 'true'
         env:
@@ -312,6 +321,12 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      pull-requests: read
+      issues: read
     steps:
       - name: Resolve native defining source
         id: source
@@ -346,6 +361,14 @@ jobs:
           owner: ltn-it
           repositories: shared-assets-lit
           permission-contents: read
+      - name: Probe fixed Website edit-history access without acceptance
+        if: >-
+          github.repository_id == '1182126063' && github.event.pull_request.number == 691 &&
+          github.event.pull_request.base.sha == '75019c1b35bfd551d1e8cbbe63025adedf7b8bdb' &&
+          github.event.pull_request.head.sha == '06de5f2b27cfd89e8aeb885fc9e600cb78b7a4bc'
+        env:
+          WEBSITE_CONSUMER_READ_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/workflow_control.py website-history-access
       - name: Enforce native review and quality on the still-current tuple
         env:
           GH_TOKEN: ${{ github.token }}
