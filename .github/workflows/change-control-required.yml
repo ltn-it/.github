@@ -150,7 +150,7 @@ jobs:
           github.repository_id == '1182126063' && github.event.pull_request.number == 691 &&
           github.event.pull_request.base.sha == '75019c1b35bfd551d1e8cbbe63025adedf7b8bdb' &&
           github.event.pull_request.head.sha == '06de5f2b27cfd89e8aeb885fc9e600cb78b7a4bc'
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ vars.RELEASE_AUTOMATION_APP_CLIENT_ID }}
           private-key: ${{ secrets.RELEASE_AUTOMATION_APP_PRIVATE_KEY }}
@@ -163,7 +163,7 @@ jobs:
           github.repository_id == '1182126063' && github.event.pull_request.number == 691 &&
           github.event.pull_request.base.sha == '75019c1b35bfd551d1e8cbbe63025adedf7b8bdb' &&
           github.event.pull_request.head.sha == '06de5f2b27cfd89e8aeb885fc9e600cb78b7a4bc'
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ vars.RELEASE_AUTOMATION_APP_CLIENT_ID }}
           private-key: ${{ secrets.RELEASE_AUTOMATION_APP_PRIVATE_KEY }}
@@ -234,7 +234,7 @@ jobs:
           retention-days: 90
       - name: Protected exact-revision Codex review
         if: steps.classify.outputs.route == 'codex' && steps.generation.outputs.deferred != 'true' && steps.reserve.outputs.deferred != 'true'
-        uses: openai/codex-action@306c6a196a99dcc6582530c396a19d2672d5e9ec # v1
+        uses: openai/codex-action@72a8252ca7bc8723ad872daa57b92783c378dc11 # v1
         with:
           openai-api-key: ${{ secrets.OPENAI_API_KEY }}
           responses-api-endpoint: ${{ steps.gateway.outputs.endpoint }}
@@ -354,7 +354,7 @@ jobs:
           github.repository_id == '1182126063' && github.event.pull_request.number == 691 &&
           github.event.pull_request.base.sha == '75019c1b35bfd551d1e8cbbe63025adedf7b8bdb' &&
           github.event.pull_request.head.sha == '06de5f2b27cfd89e8aeb885fc9e600cb78b7a4bc'
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ vars.RELEASE_AUTOMATION_APP_CLIENT_ID }}
           private-key: ${{ secrets.RELEASE_AUTOMATION_APP_PRIVATE_KEY }}
