@@ -199,6 +199,20 @@ class API:
         require(len(payload) <= MAX_OPERATION_BYTES, "native-log-size")
         return payload.decode("utf-8")
 
+    def native_run_log_archive(self, repo, run, attempt):
+        require(re.fullmatch(r"ltn-it/[A-Za-z0-9_.-]+", repo)
+                and type(run) is int and run > 0 and type(attempt) is int and attempt > 0,
+                "native-archive-locator")
+        with tempfile.TemporaryFile() as stream:
+            path = f"repos/{repo}/actions/runs/{run}/attempts/{attempt}/logs"
+            result = subprocess.run(["gh", "api", path], stdout=stream, stderr=subprocess.PIPE,
+                                    timeout=60, check=False)
+            require(result.returncode == 0, "native-archive-unavailable")
+            stream.seek(0)
+            payload = stream.read(8_000_001)
+        require(0 < len(payload) <= 8_000_000, "native-archive-size")
+        return payload
+
 
 def source_identity(job, expected_path=WORKFLOW):
     require(job.get("workflow_repository") == SOURCE, "untrusted-source-repository")
@@ -268,6 +282,9 @@ def policy(api, repo, base, source_sha, *, pull=None):
     if value is None:
         from workflow_validation_transition import policy as validation_policy
         value = validation_policy(api, repo, base, source_sha, pull)
+    if value is None:
+        from workflow_website_transition import policy as website_policy
+        value = website_policy(api, repo, base, source_sha, pull)
     if value is None:
         value = json.loads(api.file(repo, ".lit/workflow-control.json", base))
     # A namespace repair must still judge the installed protected base before
@@ -438,9 +455,66 @@ def native_jobs(api, repo, run):
     return items
 
 
+def quality_generation(run):
+    require(type(run.get("id")) is int and run["id"] > 0
+            and type(run.get("run_attempt")) is int and run["run_attempt"] > 0,
+            "quality-run-generation")
+    return run["id"], run["run_attempt"]
+
+
+def quality_run_applies(run, pull, workflow):
+    """One native PR/base/head selector for readiness and final quality proof."""
+    if (run.get("path") != workflow or run.get("head_sha") != pull["head"]["sha"]
+            or run.get("event") != "pull_request"):
+        return False
+    associations = native_pull_locators(run, "quality-run-association-malformed")
+    require(len(associations) == len(set(associations)), "quality-run-association-ambiguous")
+    expected = (pull["number"], pull["base"]["sha"], pull["head"]["sha"])
+    if expected not in associations:
+        return False
+    require(len(associations) == 1, "quality-run-association-ambiguous")
+    return True
+
+
+def latest_quality_runs(api, repo, pull, config):
+    """Resolve the native generation inside the quality authority, not its caller."""
+    head = sha(pull["head"]["sha"])
+    runs = api.pages(f"repos/{repo}/actions/runs?head_sha={head}&event=pull_request", "workflow_runs")
+    require(type(runs) is list and all(type(run) is dict and run.get("head_sha") == head for run in runs),
+            "quality-run-subject")
+    identifiers = [run.get("id") for run in runs]
+    require(all(type(identifier) is int and identifier > 0 for identifier in identifiers)
+            and len(set(identifiers)) == len(identifiers), "quality-run-index")
+    paths = {item["workflow"] for item in config["quality"]}
+    selected = {}
+    for run in runs:
+        path = run.get("path")
+        require(type(path) is str and path, "quality-workflow-unknown")
+        if path not in paths:
+            continue
+        quality_generation(run)
+        require(run.get("event") == "pull_request"
+                and native_pull_locators(run, "quality-run-association-malformed"),
+                "quality-run-association-unknown")
+        require(run.get("status") in {"completed", "queued", "in_progress", "waiting", "pending", "requested"}
+                and (run["status"] == "completed" and run.get("conclusion") in {
+                    "success", "failure", "cancelled", "timed_out", "action_required", "neutral", "skipped",
+                    "stale", "startup_failure"}
+                     or run["status"] != "completed" and run.get("conclusion") is None), "quality-run-status")
+        if quality_run_applies(run, pull, path) and (path not in selected
+                or quality_generation(run) > quality_generation(selected[path])):
+            selected[path] = run
+    return selected
+
+
 def check_quality(api, repo, pull, config):
+    latest = latest_quality_runs(api, repo, pull, config)
+    paths = {item["workflow"] for item in config["quality"]}
+    require(paths <= latest.keys(), "quality-check-missing-or-ambiguous")
+    require(all(run["status"] == "completed" for run in latest.values()), "quality-pending")
+    require(all(run["conclusion"] == "success" for run in latest.values()), "quality-not-successful")
     checks = api.pages(f"repos/{repo}/commits/{pull['head']['sha']}/check-runs?filter=latest", "check_runs")
-    proof = []
+    proof, proved = [], {}
     for required in config["quality"]:
         candidates = []
         for check in checks:
@@ -449,29 +523,42 @@ def check_quality(api, repo, pull, config):
             match = re.fullmatch(rf"https://github.com/{re.escape(repo)}/actions/runs/([1-9][0-9]*)/job/([1-9][0-9]*)", check.get("details_url", ""))
             require(match is not None, "quality-job-origin")
             run = api.call(f"repos/{repo}/actions/runs/{match[1]}")
-            if run["path"] != required["workflow"] or run["head_sha"] != pull["head"]["sha"]:
-                continue
             # Default PR checkout tests the integration represented by this native
             # association. Never accept a B1/H run for B2/H, or a head-only push
             # as proof of an untested PR integration.
-            associated = [pr for pr in run.get("pull_requests", []) if pr.get("number") == pull["number"]
-                          and pr.get("base", {}).get("sha") == pull["base"]["sha"]
-                          and pr.get("head", {}).get("sha") == pull["head"]["sha"]]
-            if run.get("event") == "pull_request" and len(associated) == 1:
+            if quality_run_applies(run, pull, required["workflow"]):
                 candidates.append((run, check, int(match[2])))
         require(candidates, "quality-check-missing-or-ambiguous")
         # Newer pending/failed evidence cannot be hidden behind an older success.
-        run, check, job_id = max(candidates, key=lambda item: (item[0]["id"], item[0]["run_attempt"], item[1]["id"]))
+        run, check, job_id = max(candidates, key=lambda item: (*quality_generation(item[0]), item[1]["id"]))
+        minimum = latest.get(required["workflow"])
+        require(minimum is None or quality_generation(run) >= quality_generation(minimum), "quality-pending")
+        require(run.get("status") == "completed", "quality-pending")
+        require(run.get("conclusion") == "success", "quality-not-successful")
         require(check.get("status") == "completed", "quality-pending")
         require(check.get("conclusion") == "success", "quality-not-successful")
         require(any(job["id"] == job_id and job.get("check_run_url", "").endswith(f"/{check['id']}")
                     and job["conclusion"] == "success" for job in native_jobs(api, repo, run)), "quality-native-job")
         proof.append({"check": check["id"], "run": run["id"], "attempt": run["run_attempt"],
                       "base": pull["base"]["sha"], "head": pull["head"]["sha"]})
+        path, generation = required["workflow"], quality_generation(run)
+        require(path not in proved or proved[path] == generation, "quality-pending")
+        proved[path] = generation
+    # This same fence also protects finalization when no readiness caller ran,
+    # and a generation started while native checks/jobs were being acquired.
+    final = latest_quality_runs(api, repo, pull, config)
+    require(paths <= final.keys(), "quality-check-missing-or-ambiguous")
+    for path, run in final.items():
+        require(run["status"] == "completed", "quality-pending")
+        require(run["conclusion"] == "success", "quality-not-successful")
+        require(proved[path] >= quality_generation(run), "quality-pending")
     return proof
 
 
 def validate_signal(api, repo, pull):
+    from workflow_website_transition import evidence, initial_subject
+    if initial_subject(repo, pull.get("base", {}).get("sha"), pull):
+        return evidence(api, repo, pull, additional_quality=True)
     path = ".github/workflows/review-events.yml"
     trusted = (Path(__file__).resolve().parents[1] / path).read_bytes()
     require(api.file(repo, path, pull["head"]["sha"]) == trusted, "candidate-review-signal-missing-or-modified")
@@ -1100,6 +1187,56 @@ def copilot_review(api, repo, pull):
             result["generated_artifact_coverage"] = generated_lock_coverage(
                 api, repo, pull, descriptor, frame["unreviewed_files"])
     return result
+
+
+def current_copilot_review(api, repo, pull):
+    from workflow_website_transition import retained_review
+    return retained_review(repo, pull, copilot_review(api, repo, pull))
+
+
+def copilot_request_owner(api, repo, pull):
+    # The first config-adoption base still executes the old protected request
+    # job for litroc. Common must wait for that one writer's genuine delivery.
+    # That old job cannot fund litdeg; Common remains its sole request writer.
+    from workflow_website_transition import OWNER, adoption_subject
+    if identity(pull.get("user", {})) == OWNER and adoption_subject(
+            api, repo, pull.get("base", {}).get("sha"), pull):
+        return "legacy"
+    return "common"
+
+
+def copilot_review_evidence(api, repo, pull, config):
+    from workflow_website_transition import (
+        adoption_subject,
+        attach_evidence,
+        initial_subject,
+        wait_quality,
+    )
+    transition = initial_subject(repo, pull.get("base", {}).get("sha"), pull) or adoption_subject(
+        api, repo, pull.get("base", {}).get("sha"), pull)
+    expected = binding(pull)
+    deadline = time.monotonic() + 2400 if transition else None
+    review = current_copilot_review(api, repo, pull)
+    for _ in range(160 if transition else 80):
+        if transition:
+            require(time.monotonic() < deadline, "website-readiness-deadline")
+        live_pull(api, repo, pull["number"], expected)
+        review = current_copilot_review(api, repo, pull)
+        if review:
+            break
+        if transition:
+            deliveries = copilot_deliveries(api, repo, pull)
+            require(not any(run.get("status") == "completed" and run.get("conclusion") != "success"
+                            for run in deliveries), "native-copilot-delivery-failed-no-automatic-retry")
+        time.sleep(15 if not transition else min(15, max(0, deadline - time.monotonic())))
+    require(review is not None, "current-copilot-review-missing")
+    if transition:
+        remaining = deadline - time.monotonic()
+        require(remaining > 0, "website-readiness-deadline")
+        wait_quality(api, repo, pull, config, seconds=remaining)
+        review = current_copilot_review(api, repo, pull)
+        require(review is not None, "current-copilot-review-missing")
+    return attach_evidence(api, repo, pull, review)
 
 
 def copilot_delivery_pending(api, repo, pull):
@@ -1940,11 +2077,12 @@ def distribution_evidence(api, repo, pull, config):
     return {"source_run": run["id"], "source_sha": receipt["source_sha"], "manifest_sha256": digest(manifest)}
 
 
-def verify_existing_route(api, repo, pull, config, route):
+def verify_existing_route(api, repo, pull, config, route, *, signal=None):
     if route == "copilot":
-        result = copilot_review(api, repo, pull)
+        result = current_copilot_review(api, repo, pull)
         require(result is not None, "current-copilot-review-missing")
-        return result
+        from workflow_website_transition import attach_evidence
+        return attach_evidence(api, repo, pull, result, initial_proof=signal)
     if route == "renovate":
         return check_renovate(api, repo, pull)
     if route == "promotion":
@@ -2056,8 +2194,9 @@ def main():
         else:
             output("approval_needed", "false")
         request_needed = False
-        if route == "copilot" and identity(pull["user"]) in FUNDED_COPILOT_AUTHORS and copilot_review(api, repo, pull) is None:
-            request_needed = not copilot_delivery_pending(api, repo, pull)
+        if route == "copilot" and identity(pull["user"]) in FUNDED_COPILOT_AUTHORS and current_copilot_review(api, repo, pull) is None:
+            request_needed = (copilot_request_owner(api, repo, pull) == "common"
+                              and not copilot_delivery_pending(api, repo, pull))
             if request_needed:
                 import workflow_funding
                 require(workflow_funding.finalized(api, repo, pull, native, event), "head-not-finalized-for-funded-review")
@@ -2073,14 +2212,15 @@ def main():
         return
     if args.operation == "request-copilot":
         require(route == "copilot" and identity(pull["user"]) in FUNDED_COPILOT_AUTHORS, "funded-author-not-allowed")
-        require(copilot_review(api, repo, pull) is None, "current-head-already-reviewed")
+        require(copilot_request_owner(api, repo, pull) == "common", "website-adoption-legacy-request-owner")
+        require(current_copilot_review(api, repo, pull) is None, "current-head-already-reviewed")
         if copilot_delivery_pending(api, repo, pull):
             return
         import workflow_funding
         require(workflow_funding.finalized(api, repo, pull, native, event), "head-not-finalized-for-funded-review")
         if not reserve_or_defer(api, repo, pull, source_sha, native, operation, "Request current Copilot review"):
             return
-        if copilot_review(api, repo, pull) is not None:
+        if current_copilot_review(api, repo, pull) is not None:
             return
         if copilot_delivery_pending(api, repo, pull):
             return
@@ -2129,14 +2269,7 @@ def main():
         require(route != "codex", "codex-job-required")
         review = None
         if route == "copilot":
-            review = copilot_review(api, repo, pull)
-            for _ in range(80):
-                live_pull(api, repo, number, expected)
-                review = copilot_review(api, repo, pull)
-                if review:
-                    break
-                time.sleep(15)
-            require(review is not None, "current-copilot-review-missing")
+            review = copilot_review_evidence(api, repo, pull, config)
         elif route == "renovate":
             review = check_renovate(api, repo, pull)
         elif route == "promotion":
@@ -2181,18 +2314,16 @@ def main():
     for observation in range(80):
         live_pull(api, repo, number, expected)
         try:
-            quality_proof = check_quality(api, repo, pull, config)
+            check_quality(api, repo, pull, config)
             break
         except ControlError as error:
             if str(error) not in {"quality-check-missing-or-ambiguous", "quality-pending"} or observation == 79:
                 raise
             time.sleep(15)
     current = live_pull(api, repo, number, expected)
-    validate_signal(api, repo, current)
+    signal = validate_signal(api, repo, current)
     conversation_guard = native_conversation_guard(api, repo, current)
-    evidence = verify_existing_route(api, repo, current, config, route)
-    if route == "copilot":
-        complete_generated_lock_quality(evidence, config, quality_proof, current)
+    evidence = verify_existing_route(api, repo, current, config, route, signal=signal)
     live_pull(api, repo, number, expected)
     if security_summary is not None:
         from workflow_security_profile import authorize
@@ -2203,6 +2334,13 @@ def main():
         require(collection_approval(api, repo, current, source_sha, approval_run,
                                     expected_attempt=int(os.environ["GITHUB_RUN_ATTEMPT"])) == authorization["approval"],
                 "collection-main-approval-decision-drift")
+    # All signal, route, security and approval acquisition is finished. This is
+    # one strict publication fence, not a second readiness/retry budget. Keep
+    # subsequent work local and bind generated coverage to these fresh records.
+    current = live_pull(api, repo, number, expected)
+    quality_proof = check_quality(api, repo, current, config)
+    if route == "copilot":
+        complete_generated_lock_quality(evidence, config, quality_proof, current)
     result = {"version": 1, "source_sha": source_sha, "binding": expected, "route": route,
                        "evidence": evidence, "authorization": authorization,
                        "native_conversation_guard": conversation_guard}
