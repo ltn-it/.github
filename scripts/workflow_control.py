@@ -2314,7 +2314,7 @@ def main():
     for observation in range(80):
         live_pull(api, repo, number, expected)
         try:
-            quality_proof = check_quality(api, repo, pull, config)
+            check_quality(api, repo, pull, config)
             break
         except ControlError as error:
             if str(error) not in {"quality-check-missing-or-ambiguous", "quality-pending"} or observation == 79:
@@ -2324,8 +2324,6 @@ def main():
     signal = validate_signal(api, repo, current)
     conversation_guard = native_conversation_guard(api, repo, current)
     evidence = verify_existing_route(api, repo, current, config, route, signal=signal)
-    if route == "copilot":
-        complete_generated_lock_quality(evidence, config, quality_proof, current)
     live_pull(api, repo, number, expected)
     if security_summary is not None:
         from workflow_security_profile import authorize
@@ -2336,6 +2334,13 @@ def main():
         require(collection_approval(api, repo, current, source_sha, approval_run,
                                     expected_attempt=int(os.environ["GITHUB_RUN_ATTEMPT"])) == authorization["approval"],
                 "collection-main-approval-decision-drift")
+    # All signal, route, security and approval acquisition is finished. This is
+    # one strict publication fence, not a second readiness/retry budget. Keep
+    # subsequent work local and bind generated coverage to these fresh records.
+    current = live_pull(api, repo, number, expected)
+    quality_proof = check_quality(api, repo, current, config)
+    if route == "copilot":
+        complete_generated_lock_quality(evidence, config, quality_proof, current)
     result = {"version": 1, "source_sha": source_sha, "binding": expected, "route": route,
                        "evidence": evidence, "authorization": authorization,
                        "native_conversation_guard": conversation_guard}
