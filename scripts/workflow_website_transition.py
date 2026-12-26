@@ -158,6 +158,8 @@ class SourceRead(API):
 def evidence(api, repo, pull, *, additional_quality):
     if not initial_subject(repo, pull.get("base", {}).get("sha"), pull):
         return None
+    consumer_token = os.environ.get("WEBSITE_CONSUMER_READ_TOKEN")
+    require(bool(consumer_token), "website-consumer-read-token-missing")
     policy(api, repo, BASE, None, pull)
     value = descriptor()
     source = value["runtime"]
@@ -181,7 +183,12 @@ def evidence(api, repo, pull, *, additional_quality):
                    "--runtime", "/private", "--repository", REPOSITORY, "--number", "691"]
         if additional_quality:
             command.append("--additional-quality")
-        result = subprocess.run(command, capture_output=True, timeout=600, check=False)
+        # The provider issues this bearer with read-only Website permissions.
+        # Never inherit the host funding/source bearers into this process boundary.
+        environment = dict(os.environ, GH_TOKEN=consumer_token)
+        for name in ("GITHUB_TOKEN", "WEBSITE_SOURCE_READ_TOKEN", "WEBSITE_CONSUMER_READ_TOKEN"):
+            environment.pop(name, None)
+        result = subprocess.run(command, env=environment, capture_output=True, timeout=600, check=False)
         require(result.returncode == 0 and 0 < len(result.stdout) <= 100_000,
                 "website-private-native-continuation-unavailable")
         try:

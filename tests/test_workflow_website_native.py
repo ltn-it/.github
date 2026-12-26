@@ -33,6 +33,11 @@ def native_result():
 
 
 class PrivateRuntime(unittest.TestCase):
+    def setUp(self):
+        consumer = mock.patch.dict(os.environ, {"WEBSITE_CONSUMER_READ_TOKEN": "read-only-consumer-fixture"})
+        consumer.start()
+        self.addCleanup(consumer.stop)
+
     def test_defining_descriptor_not_a_consumer_flag(self):
         with mock.patch.object(Path, "read_bytes", return_value=json.dumps(descriptor()).encode()):
             self.assertEqual(website.descriptor(), descriptor())
@@ -67,6 +72,94 @@ class PrivateRuntime(unittest.TestCase):
         self.assertNotIn("WEBSITE_SOURCE_READ_TOKEN", " ".join(command))
         self.assertNotIn("RELEASE_AUTOMATION_APP_PRIVATE_KEY", " ".join(command))
         self.assertEqual(proof["runtime_revision"], "a" * 40)
+
+    def test_missing_consumer_never_falls_back_to_host_credentials(self):
+        for missing in (None, ""):
+            with self.subTest(missing=missing), mock.patch.dict(os.environ, {
+                    "GH_TOKEN": "funding-fixture", "GITHUB_TOKEN": "alternative-fixture",
+                    "WEBSITE_SOURCE_READ_TOKEN": "source-fixture"}):
+                if missing is None:
+                    os.environ.pop("WEBSITE_CONSUMER_READ_TOKEN", None)
+                else:
+                    os.environ["WEBSITE_CONSUMER_READ_TOKEN"] = missing
+                with (mock.patch.object(website.SourceRead, "file") as reader,
+                      mock.patch.object(website.subprocess, "run") as run,
+                      self.assertRaisesRegex(control.ControlError, "consumer-read-token-missing")):
+                    website.evidence(API(), website.REPOSITORY, subject(), additional_quality=False)
+                reader.assert_not_called()
+                run.assert_not_called()
+
+    def test_real_subprocess_receives_only_read_bearer_and_explicit_container_environment(self):
+        raw = b"trusted test fixture; never a deployed runtime\n"
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            capture = directory / "capture.json"
+            shim = directory / "docker"
+            shim.write_text("#!" + sys.executable + "\n" +
+                            "import json, os, sys\n"
+                            "args = sys.argv[1:]\n"
+                            "forwarded = {}\n"
+                            "for i, arg in enumerate(args):\n"
+                            "    if arg == '--env':\n"
+                            "        key, sep, value = args[i + 1].partition('=')\n"
+                            "        forwarded[key] = value if sep else os.environ.get(key)\n"
+                            "with open(" + repr(str(capture)) + ", 'w') as stream:\n"
+                            "    json.dump({'args': args, 'forwarded': forwarded, 'credentials': "
+                            "{key: os.environ.get(key) for key in "
+                            "['GH_TOKEN', 'GITHUB_TOKEN', 'WEBSITE_SOURCE_READ_TOKEN', "
+                            "'WEBSITE_CONSUMER_READ_TOKEN']}}, stream)\n"
+                            "print(" + repr(json.dumps(native_result())) + ")\n")
+            shim.chmod(0o700)
+            with (mock.patch.dict(os.environ, {"PATH": str(directory) + os.pathsep + os.environ["PATH"],
+                                               "GH_TOKEN": "funding-fixture", "GITHUB_TOKEN": "alternative-fixture",
+                                               "WEBSITE_SOURCE_READ_TOKEN": "source-fixture"}),
+                  mock.patch.object(website, "descriptor", return_value=descriptor()),
+                  mock.patch.object(website.SourceRead, "file", return_value=raw)):
+                proof = website.evidence(API(), website.REPOSITORY, subject(), additional_quality=True)
+                self.assertEqual(os.environ["GH_TOKEN"], "funding-fixture")
+            observed = json.loads(capture.read_text())
+            self.assertEqual(observed["forwarded"], {"GH_TOKEN": "read-only-consumer-fixture",
+                                                     "GH_CONFIG_DIR": "/tmp/gh", "PYTHONDONTWRITEBYTECODE": "1"})
+            self.assertEqual(observed["credentials"], {"GH_TOKEN": "read-only-consumer-fixture",
+                                                       "GITHUB_TOKEN": None, "WEBSITE_SOURCE_READ_TOKEN": None,
+                                                       "WEBSITE_CONSUMER_READ_TOKEN": None})
+            for token in ("funding-fixture", "alternative-fixture", "source-fixture", "read-only-consumer-fixture"):
+                self.assertNotIn(token, " ".join(observed["args"]))
+            self.assertEqual(proof["runtime_revision"], "a" * 40)
+
+    def test_workflow_issues_separate_website_read_token_only_where_host_can_write(self):
+        import yaml
+        root = Path(__file__).resolve().parents[1]
+        workflow = yaml.safe_load((root / ".github/workflows/change-control-required.yml").read_text())
+        jobs = workflow["jobs"]
+        review = jobs["review"]
+        required = jobs["required"]
+        self.assertEqual(review["permissions"]["pull-requests"], "write")
+        self.assertEqual(required.get("permissions", workflow["permissions"]),
+                         {"contents": "read", "actions": "read", "checks": "read", "pull-requests": "read"})
+        review_steps = {step.get("id", step["name"]): step for step in review["steps"]}
+        final_steps = {step.get("id", step["name"]): step for step in required["steps"]}
+        consumer = review_steps["website-consumer"]
+        source = review_steps["website-source"]
+        self.assertEqual(consumer["uses"], source["uses"])
+        self.assertEqual(consumer["if"], source["if"])
+        for expected in ("1182126063", "691", website.BASE, website.HEAD):
+            self.assertIn(expected, consumer["if"])
+        self.assertEqual(consumer["with"], {"client-id": source["with"]["client-id"],
+                         "private-key": source["with"]["private-key"], "owner": "ltn-it", "repositories": "website",
+                         **{f"permission-{scope}": "read" for scope in ("actions", "checks", "contents", "pull-requests")}})
+        for steps in (review_steps, final_steps):
+            self.assertEqual(steps["website-source"]["with"],
+                             {"client-id": source["with"]["client-id"], "private-key": source["with"]["private-key"],
+                              "owner": "ltn-it", "repositories": "shared-assets-lit", "permission-contents": "read"})
+        self.assertNotIn("website-consumer", final_steps)
+        for steps, command, expected in ((review_steps, "review", "${{ steps.website-consumer.outputs.token }}"),
+                                          (final_steps, "finalize", "${{ github.token }}")):
+            step = next(step for step in steps.values()
+                        if step.get("run") == "python3 -B scripts/workflow_control.py " + command)
+            self.assertEqual(step["env"]["WEBSITE_CONSUMER_READ_TOKEN"], expected)
+            self.assertEqual(step["env"]["GH_TOKEN"], "${{ github.token }}")
+            self.assertEqual(step["env"]["WEBSITE_SOURCE_READ_TOKEN"], "${{ steps.website-source.outputs.token }}")
 
     def test_substituted_source_never_executes(self):
         with (mock.patch.object(website, "descriptor", return_value=descriptor()),
