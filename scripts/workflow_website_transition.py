@@ -57,63 +57,22 @@ def wait_quality(api, repo, pull, config, *, seconds=2400, clock=time.monotonic,
     without changing either deadline
     or repeating a review. A queued newer run cannot hide behind an old success.
     """
-    from workflow_control import (
-        binding,
-        check_quality,
-        live_pull,
-        native_pull_locators,
-        quality_generation,
-        quality_run_applies,
-    )
+    from workflow_control import binding, check_quality, live_pull
     if not (initial_subject(repo, pull.get("base", {}).get("sha"), pull)
             or adoption_subject(api, repo, pull.get("base", {}).get("sha"), pull)):
         return
     expected, deadline = binding(pull), clock() + seconds
-    head = sha(pull.get("head", {}).get("sha"))
-    paths = {item["workflow"] for item in config["quality"]}
     while True:
         require(clock() < deadline, "website-readiness-deadline")
         live_pull(api, repo, pull["number"], expected)
-        runs = api.pages(f"repos/{repo}/actions/runs?head_sha={head}&event=pull_request", "workflow_runs")
-        require(type(runs) is list and all(type(run) is dict and run.get("head_sha") == head for run in runs),
-                "website-readiness-run-subject")
-        identifiers = [run.get("id") for run in runs]
-        require(all(type(identifier) is int and identifier > 0 for identifier in identifiers)
-                and len(set(identifiers)) == len(identifiers), "website-readiness-run-index")
-        selected = {}
-        for run in runs:
-            path = run.get("path")
-            require(type(path) is str and path, "website-readiness-workflow-unknown")
-            if path not in paths:
-                continue
-            quality_generation(run)
-            require(run.get("event") == "pull_request"
-                    and native_pull_locators(run, "quality-run-association-malformed"),
-                    "website-readiness-run-association-unknown")
-            require(run.get("status") in {"completed", "queued", "in_progress", "waiting", "pending", "requested"}
-                    and (run["status"] == "completed" and run.get("conclusion") in {
-                        "success", "failure", "cancelled", "timed_out", "action_required", "neutral", "skipped",
-                        "stale", "startup_failure"}
-                         or run["status"] != "completed" and run.get("conclusion") is None),
-                    "website-readiness-run-status")
-            if quality_run_applies(run, pull, path) and (path not in selected
-                    or quality_generation(run) > quality_generation(selected[path])):
-                selected[path] = run
-        relevant = list(selected.values())
-        pending = any(run["status"] != "completed" for run in relevant)
-        require(all(run.get("conclusion") == "success" for run in relevant
-                    if run.get("status") == "completed"), "website-readiness-quality-failed")
-        if not pending:
+        try:
+            check_quality(api, repo, pull, config)
+        except ControlError as error:
+            if str(error) not in {"quality-check-missing-or-ambiguous", "quality-pending"}:
+                raise
+        else:
             require(clock() < deadline, "website-readiness-deadline")
-            try:
-                check_quality(api, repo, pull, config,
-                              minimum_generations={path: quality_generation(run) for path, run in selected.items()})
-            except ControlError as error:
-                if str(error) not in {"quality-check-missing-or-ambiguous", "quality-pending"}:
-                    raise
-            else:
-                require(clock() < deadline, "website-readiness-deadline")
-                return True
+            return True
         remaining = deadline - clock()
         require(remaining > 0, "website-readiness-deadline")
         sleep(min(15, remaining))
@@ -280,6 +239,7 @@ def completed_core_jobs(api, pull, run, native, source_sha):
     names = ("Source common quality", "Protected current revision", "Current revision review")
     fields = ("id", "run_id", "run_attempt", "name", "head_sha", "status", "conclusion",
               "check_run_url", "completed_at")
+    association_fields = tuple(field for field in fields if field != "run_attempt")
     endpoint = f"repos/{REPOSITORY}/actions/runs/{native['run']}"
     attempt = native["attempt"]
     def before_merge(value):
@@ -328,37 +288,55 @@ def completed_core_jobs(api, pull, run, native, source_sha):
         # attempt's predecessors in the complete native history instead.
         locator_path = endpoint + "/jobs?filter=all"
     located = api.pages(locator_path, "jobs")
-    require(type(located) is list and all(type(item.get("id")) is int and item["id"] > 0
-            and item.get("run_id") == run["id"] and type(item.get("run_attempt")) is int
-            and 0 < item["run_attempt"] <= latest["run_attempt"] and item.get("head_sha") == HEAD
-            and item.get("status") == "completed" for item in located), "website-common-core-locator-origin")
-    require(all(item.get("run_id") == run["id"] and item.get("run_attempt") == attempt
-                and item.get("head_sha") == HEAD for item in current), "website-common-core-current-membership")
+    actual_jobs = {}
+
+    def resolve(rows, ceiling, reason):
+        require(type(rows) is list and all(type(item) is dict and type(item.get("id")) is int and item["id"] > 0
+                and item.get("run_id") == run["id"] and type(item.get("run_attempt")) is int
+                and 0 < item["run_attempt"] <= ceiling and item.get("head_sha") == HEAD
+                and item.get("status") == "completed" for item in rows)
+                and len({item["id"] for item in rows}) == len(rows), reason)
+        resolved = []
+        for item in rows:
+            if item.get("name") not in names:
+                continue
+            if item["id"] not in actual_jobs:
+                actual_jobs[item["id"]] = api.call(f"repos/{REPOSITORY}/actions/jobs/{item['id']}")
+            actual = actual_jobs[item["id"]]
+            # Native LISTs can tag carried jobs with the association's attempt.
+            # Only the actual job endpoint defines the execution's origin.
+            require(all(actual.get(field) == item.get(field) for field in association_fields)
+                    and type(actual.get("run_attempt")) is int
+                    and 0 < actual["run_attempt"] <= item["run_attempt"], reason)
+            resolved.append(actual)
+        return resolved
+
+    resolved_located = resolve(located, latest["run_attempt"], "website-common-core-locator-origin")
+    resolved_current = resolve(current, attempt, "website-common-core-current-membership")
     observations, core, origins = [], [], {}
     for name in names:
-        candidates = [item for item in located if item.get("name") == name and item["run_attempt"] <= attempt]
+        candidates = [item for item in resolved_located if item.get("name") == name and item["run_attempt"] <= attempt]
         require(candidates, "website-common-core-job-missing")
         newest = max(item["run_attempt"] for item in candidates)
         matches = [item for item in candidates if item["run_attempt"] == newest]
         require(len(matches) == 1, "website-common-core-job-ambiguous")
-        actual = api.call(f"repos/{REPOSITORY}/actions/jobs/{matches[0]['id']}")
-        require(all(actual.get(key) == matches[0].get(key) for key in fields)
-                and actual.get("status") == "completed" and actual.get("conclusion") == "success"
+        actual = matches[0]
+        require(actual.get("status") == "completed" and actual.get("conclusion") == "success"
                 and before_merge(actual.get("completed_at")), "website-common-core-job-not-successful-before-merge")
-        members = [item for item in current if item.get("name") == name]
-        require((len(members) == 1 and all(members[0].get(key) == actual.get(key) for key in fields))
-                if newest == attempt else not members, "website-common-core-current-association")
+        members = [item for item in resolved_current if item.get("name") == name]
+        require(len(members) <= 1 and (newest != attempt or len(members) == 1)
+                and (not members or all(members[0].get(key) == actual.get(key) for key in fields)),
+                "website-common-core-current-association")
         if name == "Current revision review":
             require(newest == attempt and actual["id"] == native["job"], "website-common-core-current-gate")
         if newest not in origins:
             original = api.call(endpoint + f"/attempts/{newest}")
             origin(original, newest)
             originals = native_jobs(api, REPOSITORY, original)
-            require(all(item.get("run_id") == run["id"] and item.get("run_attempt") == newest
-                        and item.get("head_sha") == HEAD for item in originals),
-                    "website-common-core-original-membership")
-            origins[newest] = {"run": original, "jobs": originals}
-        original_members = [item for item in origins[newest]["jobs"] if item.get("name") == name]
+            canonical_originals = resolve(originals, newest, "website-common-core-original-membership")
+            origins[newest] = {"run": original, "jobs": originals, "resolved": canonical_originals}
+        original_members = [item for item in origins[newest]["resolved"]
+                            if item.get("name") == name and item["run_attempt"] == newest]
         require(len(original_members) == 1 and all(original_members[0].get(key) == actual.get(key) for key in fields),
                 "website-common-core-original-job-missing")
         match = re.fullmatch(r"https://api\.github\.com/repos/ltn-it/website/check-runs/([1-9][0-9]*)",

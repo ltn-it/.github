@@ -112,6 +112,48 @@ class CompletedCoreJobs(unittest.TestCase):
         self.assertEqual(observed["observations"][0]["check"]["id"], 5101)
         self.assertEqual(observed["observations"][0]["job"]["id"], 101)
 
+    def test_latest_list_current_attempt_tags_do_not_replace_actual_carried_origins(self):
+        api, pull, state = self.fixture()
+        state["associated"] = [dict(job, run_attempt=2) for job in state["associated"]]
+        jobs, observed = self.invoke(api, pull, state)
+        self.assertEqual([job["run_attempt"] for job in jobs], [1, 1, 2])
+        self.assertEqual([job["run_attempt"] for job in observed["located"]], [2, 2, 2])
+        self.assertIn(PREFIX + "/actions/runs/123/attempts/1", [call.args[0] for call in api.call.call_args_list])
+
+    def test_attempt_inventory_can_explicitly_include_authenticated_carried_jobs(self):
+        api, pull, state = self.fixture(3, review_attempt=3)
+        state["associated"] = [dict(job, run_attempt=3) for job in state["associated"]]
+        state["history"][3].insert(0, dict(state["jobs"][101], run_attempt=3))
+        jobs, _ = self.invoke(api, pull, state)
+        self.assertEqual([job["run_attempt"] for job in jobs], [1, 3, 3])
+
+    def test_retagged_job_still_requires_real_origin_inventory_and_unambiguous_identity(self):
+        for change in (lambda s: s["history"][1].clear(),
+                       lambda s: s["jobs"][102].update(run_attempt=0),
+                       lambda s: s["jobs"][102].update(run_id=999),
+                       lambda s: s["associated"].append(dict(s["associated"][1]))):
+            api, pull, state = self.fixture()
+            state["associated"] = [dict(job, run_attempt=2) for job in state["associated"]]
+            change(state)
+            with self.subTest(change=change), self.assertRaises(control.ControlError):
+                self.invoke(api, pull, state)
+
+    def test_actual_new_failure_cannot_hide_behind_a_later_list_association_tag(self):
+        api, pull, state = self.fixture(closure=True)
+        newer = dict(state["jobs"][102], id=202, run_attempt=2, conclusion="failure")
+        newer["check_run_url"] = PREFIX + "/check-runs/5202"
+        state["jobs"][202] = newer
+        state["history"][2].append(newer)
+        original = api.pages.side_effect
+
+        def retag(path, key):
+            rows = original(path, key)
+            return [dict(job, run_attempt=3) for job in rows] if "filter=all" in path else rows
+
+        api.pages.side_effect = retag
+        with self.assertRaisesRegex(control.ControlError, "not-successful-before-merge"):
+            self.invoke(api, pull, state)
+
     def test_review_and_gate_attempt_three_can_carry_quality_one(self):
         api, pull, state = self.fixture(3, review_attempt=3)
         jobs, _ = self.invoke(api, pull, state)
@@ -258,6 +300,13 @@ class CompletedCoreJobs(unittest.TestCase):
         result = self.completed(values)
         self.assertEqual(result['attempt'], 2)
         self.assertEqual(result['job'], 203)
+        self.assertTrue(result['completed_before_merge'])
+
+    def test_completed_premerge_accepts_only_authenticated_origins_of_retagged_carried_jobs(self):
+        values = self.completed_fixture()
+        values[2]['associated'] = [dict(job, run_attempt=2) for job in values[2]['associated']]
+        result = self.completed(values)
+        self.assertEqual((result['attempt'], result['job']), (2, 203))
         self.assertTrue(result['completed_before_merge'])
 
     def test_changed_native_generation_after_artifact_is_rejected(self):

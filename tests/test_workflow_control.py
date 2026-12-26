@@ -1,4 +1,5 @@
 """Trust boundaries and paid-effect admission; no live credentials or model calls."""
+import copy
 import json
 import os
 import subprocess
@@ -945,21 +946,25 @@ class ControlTests(unittest.TestCase):
             return {'id': i, 'name': 'repository / quality', 'app': {'id': 15368},
                     'status': 'completed', 'conclusion': 'success',
                     'details_url': f'https://github.com/{REPO}/actions/runs/{i}/job/{i}'}
-        native = run(10) | {'path': '.github/workflows/repository-quality.yml', 'event': 'pull_request'}
+        native = run(10) | {'path': '.github/workflows/repository-quality.yml', 'event': 'pull_request',
+                            'status': 'completed', 'conclusion': 'success'}
         api = Mock()
-        api.pages.side_effect = [[check(9), check(10)], [{'id': 10, 'run_id': 10,
-                                'check_run_url': 'https://api.github.com/check-runs/10', 'conclusion': 'success'}]]
-        api.call.side_effect = [native | {'id': 9, 'event': 'push'}, native]
+        state = {'runs': [native], 'checks': [check(9), check(10)],
+                 'actual': {9: native | {'id': 9, 'event': 'push'}, 10: native},
+                 'jobs': [{'id': 10, 'run_id': 10, 'check_run_url': 'https://api.github.com/check-runs/10',
+                           'conclusion': 'success'}]}
+        api.pages.side_effect = lambda path, key: copy.deepcopy(state[
+            {'workflow_runs': 'runs', 'check_runs': 'checks', 'jobs': 'jobs'}[key]])
+        api.call.side_effect = lambda path: copy.deepcopy(state['actual'][int(path.rsplit('/', 1)[1])])
         config = {'quality': [{'job': 'repository / quality', 'workflow': '.github/workflows/repository-quality.yml'}]}
         self.assertEqual(10, control.check_quality(api, REPO, value, config)[0]['run'])
         for change, error in (({'status': 'in_progress'}, 'quality-pending'),
                               ({'conclusion': 'failure'}, 'quality-not-successful')):
-            api.pages.side_effect = [[check(9), check(10) | change]]
-            api.call.side_effect = [native | {'id': 9}, native]
+            state['checks'] = [check(9), check(10) | change]
             with self.subTest(change=change), self.assertRaisesRegex(control.ControlError, error):
                 control.check_quality(api, REPO, value, config)
         old = native | {'pull_requests': [{'number': 3, 'base': {'sha': 'f' * 40}, 'head': {'sha': HEAD}}]}
-        api.pages.side_effect = [[check(10)]]; api.call.side_effect = [old]
+        state.update(runs=[old], checks=[check(10)], actual={10: old})
         with self.assertRaisesRegex(control.ControlError, 'quality-check-missing'):
             control.check_quality(api, REPO, value, config)
 
@@ -1882,7 +1887,10 @@ class GeneratedLockTests(unittest.TestCase):
             check = {'name': 'Trivy', 'app': {'id': 15368}, 'id': 7, 'status': status,
                      'conclusion': conclusion,
                      'details_url': f'https://github.com/{REPO}/actions/runs/10/job/11'}
-            api = Mock(); api.pages.return_value = [check]; api.call.return_value = native
+            native.update(status=status, conclusion=conclusion)
+            api = Mock()
+            api.pages.side_effect = lambda path, key, native=native, check=check: [native] if key == 'workflow_runs' else [check]
+            api.call.return_value = native
             with self.subTest(status=status), self.assertRaisesRegex(control.ControlError, 'quality-'):
                 control.check_quality(api, REPO, value, {'quality': [
                     {'workflow': '.github/workflows/container-trivy.yml', 'job': 'Trivy'}]})

@@ -476,9 +476,45 @@ def quality_run_applies(run, pull, workflow):
     return True
 
 
-def check_quality(api, repo, pull, config, *, minimum_generations=None):
+def latest_quality_runs(api, repo, pull, config):
+    """Resolve the native generation inside the quality authority, not its caller."""
+    head = sha(pull["head"]["sha"])
+    runs = api.pages(f"repos/{repo}/actions/runs?head_sha={head}&event=pull_request", "workflow_runs")
+    require(type(runs) is list and all(type(run) is dict and run.get("head_sha") == head for run in runs),
+            "quality-run-subject")
+    identifiers = [run.get("id") for run in runs]
+    require(all(type(identifier) is int and identifier > 0 for identifier in identifiers)
+            and len(set(identifiers)) == len(identifiers), "quality-run-index")
+    paths = {item["workflow"] for item in config["quality"]}
+    selected = {}
+    for run in runs:
+        path = run.get("path")
+        require(type(path) is str and path, "quality-workflow-unknown")
+        if path not in paths:
+            continue
+        quality_generation(run)
+        require(run.get("event") == "pull_request"
+                and native_pull_locators(run, "quality-run-association-malformed"),
+                "quality-run-association-unknown")
+        require(run.get("status") in {"completed", "queued", "in_progress", "waiting", "pending", "requested"}
+                and (run["status"] == "completed" and run.get("conclusion") in {
+                    "success", "failure", "cancelled", "timed_out", "action_required", "neutral", "skipped",
+                    "stale", "startup_failure"}
+                     or run["status"] != "completed" and run.get("conclusion") is None), "quality-run-status")
+        if quality_run_applies(run, pull, path) and (path not in selected
+                or quality_generation(run) > quality_generation(selected[path])):
+            selected[path] = run
+    return selected
+
+
+def check_quality(api, repo, pull, config):
+    latest = latest_quality_runs(api, repo, pull, config)
+    paths = {item["workflow"] for item in config["quality"]}
+    require(paths <= latest.keys(), "quality-check-missing-or-ambiguous")
+    require(all(run["status"] == "completed" for run in latest.values()), "quality-pending")
+    require(all(run["conclusion"] == "success" for run in latest.values()), "quality-not-successful")
     checks = api.pages(f"repos/{repo}/commits/{pull['head']['sha']}/check-runs?filter=latest", "check_runs")
-    proof = []
+    proof, proved = [], {}
     for required in config["quality"]:
         candidates = []
         for check in checks:
@@ -495,14 +531,27 @@ def check_quality(api, repo, pull, config, *, minimum_generations=None):
         require(candidates, "quality-check-missing-or-ambiguous")
         # Newer pending/failed evidence cannot be hidden behind an older success.
         run, check, job_id = max(candidates, key=lambda item: (*quality_generation(item[0]), item[1]["id"]))
-        minimum = (minimum_generations or {}).get(required["workflow"])
-        require(minimum is None or quality_generation(run) >= minimum, "quality-pending")
+        minimum = latest.get(required["workflow"])
+        require(minimum is None or quality_generation(run) >= quality_generation(minimum), "quality-pending")
+        require(run.get("status") == "completed", "quality-pending")
+        require(run.get("conclusion") == "success", "quality-not-successful")
         require(check.get("status") == "completed", "quality-pending")
         require(check.get("conclusion") == "success", "quality-not-successful")
         require(any(job["id"] == job_id and job.get("check_run_url", "").endswith(f"/{check['id']}")
                     and job["conclusion"] == "success" for job in native_jobs(api, repo, run)), "quality-native-job")
         proof.append({"check": check["id"], "run": run["id"], "attempt": run["run_attempt"],
                       "base": pull["base"]["sha"], "head": pull["head"]["sha"]})
+        path, generation = required["workflow"], quality_generation(run)
+        require(path not in proved or proved[path] == generation, "quality-pending")
+        proved[path] = generation
+    # This same fence also protects finalization when no readiness caller ran,
+    # and a generation started while native checks/jobs were being acquired.
+    final = latest_quality_runs(api, repo, pull, config)
+    require(paths <= final.keys(), "quality-check-missing-or-ambiguous")
+    for path, run in final.items():
+        require(run["status"] == "completed", "quality-pending")
+        require(run["conclusion"] == "success", "quality-not-successful")
+        require(proved[path] >= quality_generation(run), "quality-pending")
     return proof
 
 

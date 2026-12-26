@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -370,12 +371,53 @@ class PilotReadinessAndMetadata(unittest.TestCase):
         self.check_indexes = [[], self.success]
         self.assertTrue(self.exercise())
         self.assertEqual(self.now, 15)
-        self.assertEqual(sum(call.args[1] == "check_runs" for call in self.api.pages.call_args_list), 2)
+        self.assertEqual(sum(call.args[1] == "check_runs" for call in self.api.pages.call_args_list), 1)
 
-    def test_empty_index_can_handoff_to_already_authoritative_successful_checks(self):
-        self.indexes = [[]]
-        self.assertTrue(self.exercise())
-        self.assertEqual(self.now, 0)
+    def test_empty_or_partial_index_cannot_authorize_visible_old_successful_checks(self):
+        for rows in ([], self.success[:1]):
+            self.setUp()
+            self.indexes = [rows]
+            with self.subTest(rows=rows), self.assertRaisesRegex(control.ControlError, "deadline"):
+                self.exercise()
+            self.assertEqual(self.now, 30)
+            self.assertFalse(any(call.args[1] == "check_runs" for call in self.api.pages.call_args_list))
+
+    def test_final_index_must_still_authenticate_every_required_workflow(self):
+        for final in ([], self.success[:1]):
+            self.setUp()
+            self.indexes = [self.success, final]
+            with self.subTest(final=final), self.assertRaisesRegex(control.ControlError, "quality-check-missing-or-ambiguous"):
+                control.check_quality(self.api, website.REPOSITORY, self.pull, self.config)
+
+    def test_multiple_jobs_of_one_workflow_must_prove_one_common_generation(self):
+        path = website.QUALITY[0]["workflow"]
+        self.config = {"quality": [website.QUALITY[0], {"workflow": path, "job": "second quality job"}]}
+        original = self.api.pages.side_effect
+        newer = self.quality_run(11)
+        self.actual[11] = newer
+        same = {"value": True}
+
+        def pages(endpoint, key):
+            if key == "workflow_runs":
+                return [self.success[0]]
+            if key == "check_runs":
+                return [{"id": job + 10000, "name": name, "app": {"id": 15368},
+                         "status": "completed", "conclusion": "success",
+                         "details_url": f"https://github.com/{website.REPOSITORY}/actions/runs/{run}/job/{job}"}
+                        for run, job, name in [(10, 1001, website.QUALITY[0]["job"]),
+                                              (10 if same["value"] else 11, 1002, "second quality job")]]
+            if key == "jobs":
+                run = int(endpoint.split("/actions/runs/", 1)[1].split("/", 1)[0])
+                return [{"id": job, "run_id": run, "conclusion": "success",
+                         "check_run_url": f"https://api.github.com/check-runs/{job + 10000}"}
+                        for job in ([1001, 1002] if same["value"] else [1001] if run == 10 else [1002])]
+            return original(endpoint, key)
+
+        self.api.pages.side_effect = pages
+        self.assertEqual(len(control.check_quality(self.api, website.REPOSITORY, self.pull, self.config)), 2)
+        same["value"] = False
+        with self.assertRaisesRegex(control.ControlError, "quality-pending"):
+            control.check_quality(self.api, website.REPOSITORY, self.pull, self.config)
 
     def test_valid_other_pr_or_base_generations_are_separate(self):
         for number, base in ((700, website.BASE), (691, "b" * 40)):
@@ -425,7 +467,7 @@ class PilotReadinessAndMetadata(unittest.TestCase):
 
     def test_failed_quality_is_terminal(self):
         self.indexes = [[*self.success, self.quality_run(11, conclusion="failure")]]
-        with self.assertRaisesRegex(control.ControlError, "quality-failed"):
+        with self.assertRaisesRegex(control.ControlError, "quality-not-successful"):
             self.exercise()
         self.assertEqual(self.now, 0)
 
@@ -439,7 +481,53 @@ class PilotReadinessAndMetadata(unittest.TestCase):
         self.index_cost = 3
         with self.assertRaisesRegex(control.ControlError, "deadline"):
             self.exercise(seconds=2)
-        self.assertFalse(any(call.args[1] == "check_runs" for call in self.api.pages.call_args_list))
+        self.assertGreater(self.now, 2)
+
+    def test_quality_checker_itself_resolves_new_generation_without_a_caller_minimum(self):
+        for stage in ("initial", "during-checks"):
+            for status, conclusion, error in (("queued", None, "quality-pending"),
+                                               ("completed", "failure", "quality-not-successful")):
+                self.setUp()
+                newer = self.quality_run(11, status=status, conclusion=conclusion)
+                self.indexes = ([self.success, [*self.success, newer]] if stage == "during-checks"
+                                else [[*self.success, newer]])
+                with self.subTest(stage=stage, status=status), self.assertRaisesRegex(control.ControlError, error):
+                    control.check_quality(self.api, website.REPOSITORY, self.pull, self.config)
+                if stage == "during-checks":
+                    self.assertTrue(any(call.args[1] == "jobs" for call in self.api.pages.call_args_list))
+
+    def test_real_finalization_cannot_accept_a_new_generation_before_its_check_is_visible(self):
+        for stage in ("initial", "during-checks"):
+            for status, conclusion in (("queued", None), ("completed", "failure")):
+                self.setUp()
+                newer = self.quality_run(11, status=status, conclusion=conclusion)
+                self.indexes = ([self.success, [*self.success, newer]] if stage == "during-checks"
+                                else [[*self.success, newer]])
+                self.actual[9999] = {"id": 9999}
+                with tempfile.TemporaryDirectory() as temporary:
+                    event = Path(temporary) / "event.json"
+                    event.write_text(json.dumps({"pull_request": self.pull}))
+                    environment = {"GITHUB_REPOSITORY": website.REPOSITORY, "GITHUB_RUN_ID": "9999",
+                                   "NATIVE_JOB": "{}", "GITHUB_EVENT_PATH": str(event),
+                                   "COMMON_QUALITY_RESULT": "success"}
+                    error = "quality-not-successful" if conclusion == "failure" else "test-quality-retry"
+                    with (self.subTest(stage=stage, status=status),
+                          mock.patch.dict(os.environ, environment), mock.patch.object(sys, "argv", ["control", "finalize"]),
+                          mock.patch.object(control, "API", return_value=self.api),
+                          mock.patch.object(control, "current_repository", return_value=website.REPOSITORY_ID),
+                          mock.patch.object(control, "source_identity", return_value="a" * 40),
+                          mock.patch.object(control, "native_required", return_value=True),
+                          mock.patch.object(control, "operation_record", return_value={"binding": control.binding(self.pull)}),
+                          mock.patch.object(control, "policy", return_value=self.config),
+                          mock.patch.object(control, "classify", return_value="copilot"),
+                          mock.patch.object(control, "normal_approval_required", return_value=False),
+                          mock.patch.object(control, "verify_existing_route") as accepted,
+                          mock.patch.object(control.time, "sleep", side_effect=control.ControlError("test-quality-retry")),
+                          self.assertRaisesRegex(control.ControlError, error)):
+                        # The actual main(finalize) loop calls the actual checker;
+                        # fixtures replace only unrelated authority and native I/O.
+                        control.main()
+                    accepted.assert_not_called()
 
     def test_current_labels_still_need_actual_native_policy(self):
         self.pull["labels"] = [{"name": "pilot"}]
