@@ -99,8 +99,13 @@ class CollectionReleaseTests(unittest.TestCase):
                  patch.object(control, "validate_signal"), \
                  patch.object(control, "native_conversation_guard", return_value=[1]), \
                  patch.object(control, "verify_existing_route", return_value=evidence) as review:
+                order = []
+                approval.side_effect = lambda *args, **kwargs: order.append("approval") or native
+                quality.side_effect = lambda *args: order.append("quality") or []
+                review.side_effect = lambda *args, **kwargs: order.append("route") or evidence
                 os.environ["APPROVAL_RESULT"] = "success"
                 control.main()
+                self.assertEqual(["approval", "quality", "route", "approval", "quality"], order)
                 result = json.loads((Path(directory) / "control-proof.json").read_bytes())
                 self.assertEqual({"run": 10, "approval": native}, result["authorization"])
                 self.assertEqual("codex", result["route"])
@@ -108,7 +113,8 @@ class CollectionReleaseTests(unittest.TestCase):
                 self.assertEqual(2, approval.call_count)
                 for call in approval.call_args_list:
                     self.assertEqual((api, repository, review.call_args.args[2], "c" * 40, 10), call.args)
-                quality.assert_called_once()
+                self.assertEqual(2, quality.call_count)
+                self.assertEqual(quality.call_args_list[0], quality.call_args_list[1])
                 self.assertEqual("codex", review.call_args.args[-1])
 
     def test_failed_codex_job_cannot_reach_normal_approval_or_quality_acceptance(self):

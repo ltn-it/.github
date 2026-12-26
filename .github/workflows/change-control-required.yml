@@ -144,11 +144,42 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           NATIVE_JOB: ${{ toJSON(job) }}
         run: python3 -B scripts/workflow_control.py request-copilot
+      - name: Mint read-only Source token for the exact Website pilot
+        id: website-source
+        if: >-
+          github.repository_id == '1182126063' && github.event.pull_request.number == 691 &&
+          github.event.pull_request.base.sha == '75019c1b35bfd551d1e8cbbe63025adedf7b8bdb' &&
+          github.event.pull_request.head.sha == '06de5f2b27cfd89e8aeb885fc9e600cb78b7a4bc'
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.RELEASE_AUTOMATION_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_AUTOMATION_APP_PRIVATE_KEY }}
+          owner: ltn-it
+          repositories: shared-assets-lit
+          permission-contents: read
+      - name: Mint read-only consumer token for the exact Website pilot
+        id: website-consumer
+        if: >-
+          github.repository_id == '1182126063' && github.event.pull_request.number == 691 &&
+          github.event.pull_request.base.sha == '75019c1b35bfd551d1e8cbbe63025adedf7b8bdb' &&
+          github.event.pull_request.head.sha == '06de5f2b27cfd89e8aeb885fc9e600cb78b7a4bc'
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.RELEASE_AUTOMATION_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_AUTOMATION_APP_PRIVATE_KEY }}
+          owner: ltn-it
+          repositories: website
+          permission-actions: read
+          permission-checks: read
+          permission-contents: read
+          permission-pull-requests: read
       - name: Verify applicable native review or governed exemption
         if: steps.classify.outputs.route != 'codex' && steps.generation.outputs.deferred != 'true' && steps.request.outputs.deferred != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           NATIVE_JOB: ${{ toJSON(job) }}
+          WEBSITE_SOURCE_READ_TOKEN: ${{ steps.website-source.outputs.token }}
+          WEBSITE_CONSUMER_READ_TOKEN: ${{ steps.website-consumer.outputs.token }}
         run: python3 -B scripts/workflow_control.py review
       - name: Materialize complete data-only review subject
         if: steps.classify.outputs.route == 'codex' && steps.generation.outputs.deferred != 'true'
@@ -302,6 +333,19 @@ jobs:
           repository: ltn-it/.github
           ref: ${{ steps.source.outputs.sha }}
           persist-credentials: false
+      - name: Mint read-only Source token for the exact Website pilot
+        id: website-source
+        if: >-
+          github.repository_id == '1182126063' && github.event.pull_request.number == 691 &&
+          github.event.pull_request.base.sha == '75019c1b35bfd551d1e8cbbe63025adedf7b8bdb' &&
+          github.event.pull_request.head.sha == '06de5f2b27cfd89e8aeb885fc9e600cb78b7a4bc'
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.RELEASE_AUTOMATION_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_AUTOMATION_APP_PRIVATE_KEY }}
+          owner: ltn-it
+          repositories: shared-assets-lit
+          permission-contents: read
       - name: Enforce native review and quality on the still-current tuple
         env:
           GH_TOKEN: ${{ github.token }}
@@ -310,6 +354,8 @@ jobs:
           REVIEW_DEFERRED: ${{ needs.review.outputs.deferred }}
           APPROVAL_RESULT: ${{ needs.normal-approval.result }}
           COMMON_QUALITY_RESULT: ${{ needs.common-quality.result }}
+          WEBSITE_SOURCE_READ_TOKEN: ${{ steps.website-source.outputs.token }}
+          WEBSITE_CONSUMER_READ_TOKEN: ${{ github.token }}
         run: python3 -B scripts/workflow_control.py finalize
       - name: Persist exact native acceptance proof
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
