@@ -455,7 +455,28 @@ def native_jobs(api, repo, run):
     return items
 
 
-def check_quality(api, repo, pull, config):
+def quality_generation(run):
+    require(type(run.get("id")) is int and run["id"] > 0
+            and type(run.get("run_attempt")) is int and run["run_attempt"] > 0,
+            "quality-run-generation")
+    return run["id"], run["run_attempt"]
+
+
+def quality_run_applies(run, pull, workflow):
+    """One native PR/base/head selector for readiness and final quality proof."""
+    if (run.get("path") != workflow or run.get("head_sha") != pull["head"]["sha"]
+            or run.get("event") != "pull_request"):
+        return False
+    associations = native_pull_locators(run, "quality-run-association-malformed")
+    require(len(associations) == len(set(associations)), "quality-run-association-ambiguous")
+    expected = (pull["number"], pull["base"]["sha"], pull["head"]["sha"])
+    if expected not in associations:
+        return False
+    require(len(associations) == 1, "quality-run-association-ambiguous")
+    return True
+
+
+def check_quality(api, repo, pull, config, *, minimum_generations=None):
     checks = api.pages(f"repos/{repo}/commits/{pull['head']['sha']}/check-runs?filter=latest", "check_runs")
     proof = []
     for required in config["quality"]:
@@ -466,19 +487,16 @@ def check_quality(api, repo, pull, config):
             match = re.fullmatch(rf"https://github.com/{re.escape(repo)}/actions/runs/([1-9][0-9]*)/job/([1-9][0-9]*)", check.get("details_url", ""))
             require(match is not None, "quality-job-origin")
             run = api.call(f"repos/{repo}/actions/runs/{match[1]}")
-            if run["path"] != required["workflow"] or run["head_sha"] != pull["head"]["sha"]:
-                continue
             # Default PR checkout tests the integration represented by this native
             # association. Never accept a B1/H run for B2/H, or a head-only push
             # as proof of an untested PR integration.
-            associated = [pr for pr in run.get("pull_requests", []) if pr.get("number") == pull["number"]
-                          and pr.get("base", {}).get("sha") == pull["base"]["sha"]
-                          and pr.get("head", {}).get("sha") == pull["head"]["sha"]]
-            if run.get("event") == "pull_request" and len(associated) == 1:
+            if quality_run_applies(run, pull, required["workflow"]):
                 candidates.append((run, check, int(match[2])))
         require(candidates, "quality-check-missing-or-ambiguous")
         # Newer pending/failed evidence cannot be hidden behind an older success.
-        run, check, job_id = max(candidates, key=lambda item: (item[0]["id"], item[0]["run_attempt"], item[1]["id"]))
+        run, check, job_id = max(candidates, key=lambda item: (*quality_generation(item[0]), item[1]["id"]))
+        minimum = (minimum_generations or {}).get(required["workflow"])
+        require(minimum is None or quality_generation(run) >= minimum, "quality-pending")
         require(check.get("status") == "completed", "quality-pending")
         require(check.get("conclusion") == "success", "quality-not-successful")
         require(any(job["id"] == job_id and job.get("check_run_url", "").endswith(f"/{check['id']}")

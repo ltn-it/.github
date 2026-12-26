@@ -57,7 +57,14 @@ def wait_quality(api, repo, pull, config, *, seconds=2400, clock=time.monotonic,
     without changing either deadline
     or repeating a review. A queued newer run cannot hide behind an old success.
     """
-    from workflow_control import binding, check_quality, live_pull
+    from workflow_control import (
+        binding,
+        check_quality,
+        live_pull,
+        native_pull_locators,
+        quality_generation,
+        quality_run_applies,
+    )
     if not (initial_subject(repo, pull.get("base", {}).get("sha"), pull)
             or adoption_subject(api, repo, pull.get("base", {}).get("sha"), pull)):
         return
@@ -68,15 +75,39 @@ def wait_quality(api, repo, pull, config, *, seconds=2400, clock=time.monotonic,
         require(clock() < deadline, "website-readiness-deadline")
         live_pull(api, repo, pull["number"], expected)
         runs = api.pages(f"repos/{repo}/actions/runs?head_sha={head}&event=pull_request", "workflow_runs")
-        relevant = [run for run in runs if run.get("path") in paths]
-        require(relevant and all(run.get("head_sha") == head for run in relevant),
+        require(type(runs) is list and all(type(run) is dict and run.get("head_sha") == head for run in runs),
                 "website-readiness-run-subject")
-        pending = any(run.get("status") != "completed" for run in relevant)
+        identifiers = [run.get("id") for run in runs]
+        require(all(type(identifier) is int and identifier > 0 for identifier in identifiers)
+                and len(set(identifiers)) == len(identifiers), "website-readiness-run-index")
+        selected = {}
+        for run in runs:
+            path = run.get("path")
+            require(type(path) is str and path, "website-readiness-workflow-unknown")
+            if path not in paths:
+                continue
+            quality_generation(run)
+            require(run.get("event") == "pull_request"
+                    and native_pull_locators(run, "quality-run-association-malformed"),
+                    "website-readiness-run-association-unknown")
+            require(run.get("status") in {"completed", "queued", "in_progress", "waiting", "pending", "requested"}
+                    and (run["status"] == "completed" and run.get("conclusion") in {
+                        "success", "failure", "cancelled", "timed_out", "action_required", "neutral", "skipped",
+                        "stale", "startup_failure"}
+                         or run["status"] != "completed" and run.get("conclusion") is None),
+                    "website-readiness-run-status")
+            if quality_run_applies(run, pull, path) and (path not in selected
+                    or quality_generation(run) > quality_generation(selected[path])):
+                selected[path] = run
+        relevant = list(selected.values())
+        pending = any(run["status"] != "completed" for run in relevant)
         require(all(run.get("conclusion") == "success" for run in relevant
                     if run.get("status") == "completed"), "website-readiness-quality-failed")
         if not pending:
+            require(clock() < deadline, "website-readiness-deadline")
             try:
-                check_quality(api, repo, pull, config)
+                check_quality(api, repo, pull, config,
+                              minimum_generations={path: quality_generation(run) for path, run in selected.items()})
             except ControlError as error:
                 if str(error) not in {"quality-check-missing-or-ambiguous", "quality-pending"}:
                     raise

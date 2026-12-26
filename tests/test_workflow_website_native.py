@@ -265,9 +265,60 @@ class PilotReadinessAndMetadata(unittest.TestCase):
     def setUp(self):
         self.pull = dict(subject(), draft=False, state="open", title="Fixture", body="", labels=[])
         self.api = mock.Mock()
-        self.api.call.return_value = self.pull
         self.config = {"quality": website.QUALITY}
         self.now = 0
+        self.poll = -1
+        self.index_cost = 0
+        self.jobs_valid = True
+        self.success = [self.quality_run(10 * (i + 1), i) for i in range(len(website.QUALITY))]
+        self.indexes = [self.success]
+        self.check_indexes = [self.success]
+        self.actual = {run["id"]: run for run in self.success}
+        self.api.call.side_effect = self.call
+        self.api.pages.side_effect = self.pages
+
+    def quality_run(self, number, workflow=0, **changes):
+        value = {"id": number, "run_attempt": 1, "head_sha": website.HEAD,
+                 "path": website.QUALITY[workflow]["workflow"], "event": "pull_request",
+                 "pull_requests": [{"number": self.pull["number"], "base": {"sha": website.BASE},
+                                    "head": {"sha": website.HEAD}}],
+                 "status": "completed", "conclusion": "success"}
+        value.update(changes)
+        return value
+
+    def call(self, path):
+        if path.endswith("/pulls/691"):
+            return copy.deepcopy(self.pull)
+        if "/actions/runs/" in path:
+            return copy.deepcopy(self.actual[int(path.rsplit("/", 1)[1])])
+        raise AssertionError(path)
+
+    @staticmethod
+    def job_id(run):
+        return run["id"] * 100 + run["run_attempt"]
+
+    def pages(self, path, key):
+        if key == "workflow_runs":
+            self.poll += 1
+            self.now += self.index_cost
+            return copy.deepcopy(self.indexes[min(self.poll, len(self.indexes) - 1)])
+        if key == "check_runs":
+            runs = self.check_indexes[min(self.poll, len(self.check_indexes) - 1)]
+            jobs = {item["workflow"]: item["job"] for item in website.QUALITY}
+            return [{"id": self.job_id(run) + 10000, "name": jobs[run["path"]], "app": {"id": 15368},
+                     "status": run["status"], "conclusion": run["conclusion"],
+                     "details_url": f"https://github.com/{website.REPOSITORY}/actions/runs/{run['id']}/job/{self.job_id(run)}"}
+                    for run in runs]
+        if key == "jobs":
+            run = self.actual[int(path.split("/actions/runs/", 1)[1].split("/", 1)[0])]
+            return [{"id": self.job_id(run), "run_id": run["id"] if self.jobs_valid else 99999,
+                     "check_run_url": f"https://api.github.com/repos/{website.REPOSITORY}/check-runs/{self.job_id(run) + 10000}",
+                     "conclusion": run["conclusion"]}]
+        raise AssertionError((path, key))
+
+    def exercise(self, *, seconds=30):
+        return website.wait_quality(self.api, website.REPOSITORY, self.pull, self.config,
+                                    seconds=seconds, clock=self.clock, sleep=self.sleep)
 
     def clock(self):
         return self.now
@@ -276,36 +327,119 @@ class PilotReadinessAndMetadata(unittest.TestCase):
         self.now += seconds
 
     def test_queued_new_quality_cannot_hide_behind_original_success(self):
-        original = {"id": 1, "head_sha": website.HEAD, "path": website.QUALITY[0]["workflow"],
-                    "status": "completed", "conclusion": "success"}
-        newer = dict(original, id=2, status="queued", conclusion=None)
-        self.api.pages.side_effect = [[original, newer], [original, dict(newer, status="completed", conclusion="success")]]
-        with mock.patch.object(control, "check_quality", return_value=[]) as checks:
-            website.wait_quality(self.api, website.REPOSITORY, self.pull, self.config,
-                                 seconds=30, clock=self.clock, sleep=self.sleep)
+        newer = self.quality_run(11, status="queued", conclusion=None)
+        done = dict(newer, status="completed", conclusion="success")
+        self.actual[11] = done
+        self.indexes = [[*self.success, newer], [*self.success, done]]
+        self.check_indexes = [[*self.success, done]]
+        self.assertTrue(self.exercise())
         self.assertEqual(self.now, 15)
-        checks.assert_called_once()
+        self.assertTrue(any("/attempts/1/jobs" in call.args[0] for call in self.api.pages.call_args_list))
+
+    def test_old_failed_or_pending_generation_does_not_hide_new_success(self):
+        for status, conclusion in (("completed", "failure"), ("queued", None)):
+            self.setUp()
+            old = self.quality_run(9, status=status, conclusion=conclusion)
+            self.actual[9] = old
+            self.indexes = [[old, *self.success]]
+            self.check_indexes = [[old, *self.success]]
+            with self.subTest(status=status):
+                self.assertTrue(self.exercise())
+                self.assertEqual(self.now, 0)
+
+    def test_newest_attempt_uses_the_same_generation_order_as_native_quality(self):
+        newer = self.quality_run(10, run_attempt=2)
+        self.actual[10] = newer
+        self.indexes = [[newer, *self.success[1:]]]
+        self.check_indexes = [[self.quality_run(10, conclusion="failure"), newer, *self.success[1:]]]
+        self.assertTrue(self.exercise())
+        self.assertTrue(any("/attempts/2/jobs" in call.args[0] for call in self.api.pages.call_args_list))
+
+    def test_new_known_success_waits_for_its_checks_instead_of_accepting_or_failing_old_checks(self):
+        for old_conclusion in ("success", "failure"):
+            self.setUp()
+            old = self.quality_run(9, conclusion=old_conclusion)
+            self.actual[9] = old
+            self.check_indexes = [[old, *self.success[1:]], self.success]
+            with self.subTest(old_conclusion=old_conclusion):
+                self.assertTrue(self.exercise())
+                self.assertEqual(self.now, 15)
+
+    def test_empty_initial_index_and_missing_checks_retry_the_actual_quality_checker(self):
+        self.indexes = [[], self.success]
+        self.check_indexes = [[], self.success]
+        self.assertTrue(self.exercise())
+        self.assertEqual(self.now, 15)
+        self.assertEqual(sum(call.args[1] == "check_runs" for call in self.api.pages.call_args_list), 2)
+
+    def test_empty_index_can_handoff_to_already_authoritative_successful_checks(self):
+        self.indexes = [[]]
+        self.assertTrue(self.exercise())
+        self.assertEqual(self.now, 0)
+
+    def test_valid_other_pr_or_base_generations_are_separate(self):
+        for number, base in ((700, website.BASE), (691, "b" * 40)):
+            self.setUp()
+            foreign = self.quality_run(999, status="queued", conclusion=None, pull_requests=[
+                {"number": number, "base": {"sha": base}, "head": {"sha": website.HEAD}}])
+            self.actual[999] = foreign
+            self.indexes = [[*self.success, foreign]]
+            self.check_indexes = [[*self.success, foreign]]
+            with self.subTest(number=number, base=base):
+                self.assertTrue(self.exercise())
+                self.assertEqual(self.now, 0)
+
+    def test_unknown_or_ambiguous_relevant_index_metadata_fails_closed(self):
+        exact = self.quality_run(11)["pull_requests"][0]
+        changes = ({"pull_requests": None}, {"pull_requests": []}, {"pull_requests": [{}]},
+                   {"pull_requests": [exact, exact]},
+                   {"pull_requests": [exact, dict(exact, number=700)]},
+                   {"run_attempt": None}, {"run_attempt": True}, {"id": True}, {"path": None}, {"event": "push"},
+                   {"status": "unknown"}, {"conclusion": "unknown"},
+                   {"pull_requests": [{"number": 691, "base": {"sha": "bad"},
+                                       "head": {"sha": website.HEAD}}]})
+        for change in changes:
+            self.setUp()
+            self.indexes = [[*self.success, self.quality_run(11, **change)]]
+            with self.subTest(change=change), self.assertRaises(control.ControlError):
+                self.exercise()
+            self.assertEqual(self.now, 0)
+
+    def test_duplicate_run_index_and_any_returned_wrong_head_fail_closed(self):
+        for row in (self.success[0], self.quality_run(99, path="other-workflow.yml", head_sha="b" * 40)):
+            self.setUp()
+            self.indexes = [[*self.success, row]]
+            with self.subTest(row=row), self.assertRaises(control.ControlError):
+                self.exercise()
+
+    def test_older_unknown_metadata_is_not_silently_discarded(self):
+        self.indexes = [[self.quality_run(9, status="unknown"), *self.success]]
+        with self.assertRaisesRegex(control.ControlError, "run-status"):
+            self.exercise()
+
+    def test_new_queued_quality_keeps_the_existing_deadline(self):
+        self.indexes = [[*self.success, self.quality_run(11, status="queued", conclusion=None)]]
+        with self.assertRaisesRegex(control.ControlError, "deadline"):
+            self.exercise()
+        self.assertEqual(self.now, 30)
 
     def test_failed_quality_is_terminal(self):
-        self.api.pages.return_value = [{"head_sha": website.HEAD, "path": website.QUALITY[0]["workflow"],
-                                       "status": "completed", "conclusion": "failure"}]
-        with (mock.patch.object(control, "check_quality") as checks,
-              self.assertRaisesRegex(control.ControlError, "quality-failed")):
-            website.wait_quality(self.api, website.REPOSITORY, self.pull, self.config,
-                                 seconds=30, clock=self.clock, sleep=self.sleep)
-        checks.assert_not_called()
+        self.indexes = [[*self.success, self.quality_run(11, conclusion="failure")]]
+        with self.assertRaisesRegex(control.ControlError, "quality-failed"):
+            self.exercise()
+        self.assertEqual(self.now, 0)
+
+    def test_authoritative_native_job_provenance_failure_is_not_retried(self):
+        self.jobs_valid = False
+        with self.assertRaisesRegex(control.ControlError, "job-run-drift"):
+            self.exercise()
         self.assertEqual(self.now, 0)
 
     def test_api_elapsed_time_counts_against_existing_readiness_budget(self):
-        def acquire(*args):
-            self.now += 3
-            return [{"head_sha": website.HEAD, "path": website.QUALITY[0]["workflow"],
-                     "status": "completed", "conclusion": "success"}]
-        self.api.pages.side_effect = acquire
-        with (mock.patch.object(control, "check_quality", return_value=[]),
-              self.assertRaisesRegex(control.ControlError, "deadline")):
-            website.wait_quality(self.api, website.REPOSITORY, self.pull, self.config,
-                                 seconds=2, clock=self.clock, sleep=self.sleep)
+        self.index_cost = 3
+        with self.assertRaisesRegex(control.ControlError, "deadline"):
+            self.exercise(seconds=2)
+        self.assertFalse(any(call.args[1] == "check_runs" for call in self.api.pages.call_args_list))
 
     def test_current_labels_still_need_actual_native_policy(self):
         self.pull["labels"] = [{"name": "pilot"}]
