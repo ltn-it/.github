@@ -174,6 +174,22 @@ jobs:
           permission-checks: read
           permission-contents: read
           permission-pull-requests: read
+      - name: Mint minimal Parent history token for the exact Website pilot
+        id: website-history
+        if: >-
+          github.repository_id == '1182126063' && github.event.pull_request.number == 691 &&
+          github.event.pull_request.base.sha == '75019c1b35bfd551d1e8cbbe63025adedf7b8bdb' &&
+          github.event.pull_request.head.sha == '06de5f2b27cfd89e8aeb885fc9e600cb78b7a4bc'
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.RELEASE_AUTOMATION_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_AUTOMATION_APP_PRIVATE_KEY }}
+          owner: ltn-it
+          repositories: |
+            website
+            shared-assets-lit
+          permission-issues: read
+          permission-pull-requests: read
       - name: Probe fixed Website edit-history access without acceptance
         if: >-
           github.repository_id == '1182126063' && github.event.pull_request.number == 691 &&
@@ -188,6 +204,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           NATIVE_JOB: ${{ toJSON(job) }}
           WEBSITE_SOURCE_READ_TOKEN: ${{ steps.website-source.outputs.token }}
+          WEBSITE_HISTORY_READ_TOKEN: ${{ steps.website-history.outputs.token }}
           WEBSITE_CONSUMER_READ_TOKEN: ${{ steps.website-consumer.outputs.token }}
         run: python3 -B scripts/workflow_control.py review
       - name: Materialize complete data-only review subject
@@ -361,6 +378,22 @@ jobs:
           owner: ltn-it
           repositories: shared-assets-lit
           permission-contents: read
+      - name: Mint minimal Parent history token for the exact Website pilot
+        id: website-history
+        if: >-
+          github.repository_id == '1182126063' && github.event.pull_request.number == 691 &&
+          github.event.pull_request.base.sha == '75019c1b35bfd551d1e8cbbe63025adedf7b8bdb' &&
+          github.event.pull_request.head.sha == '06de5f2b27cfd89e8aeb885fc9e600cb78b7a4bc'
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.RELEASE_AUTOMATION_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_AUTOMATION_APP_PRIVATE_KEY }}
+          owner: ltn-it
+          repositories: |
+            website
+            shared-assets-lit
+          permission-issues: read
+          permission-pull-requests: read
       - name: Probe fixed Website edit-history access without acceptance
         if: >-
           github.repository_id == '1182126063' && github.event.pull_request.number == 691 &&
@@ -378,6 +411,7 @@ jobs:
           APPROVAL_RESULT: ${{ needs.normal-approval.result }}
           COMMON_QUALITY_RESULT: ${{ needs.common-quality.result }}
           WEBSITE_SOURCE_READ_TOKEN: ${{ steps.website-source.outputs.token }}
+          WEBSITE_HISTORY_READ_TOKEN: ${{ steps.website-history.outputs.token }}
           WEBSITE_CONSUMER_READ_TOKEN: ${{ github.token }}
         run: python3 -B scripts/workflow_control.py finalize
       - name: Persist exact native acceptance proof
