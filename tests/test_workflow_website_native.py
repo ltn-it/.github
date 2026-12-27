@@ -161,8 +161,15 @@ class PrivateRuntime(unittest.TestCase):
         for steps in (review_steps, final_steps):
             history = steps["website-history"]
             self.assertEqual(history["with"]["repositories"].split(), ["website", "shared-assets-lit"])
-            self.assertEqual({key: value for key, value in history["with"].items() if key.startswith("permission-")},
-                             {"permission-issues": "read", "permission-pull-requests": "read"})
+            self.assertEqual(history["if"], consumer["if"])
+            self.assertEqual(history["uses"], source["uses"])
+            self.assertEqual(history["with"], {
+                "client-id": source["with"]["client-id"],
+                "private-key": source["with"]["private-key"],
+                "owner": "ltn-it", "repositories": "website\nshared-assets-lit\n",
+                "permission-issues": "read", "permission-pull-requests": "read",
+                "permission-contents": "read",
+            })
         for steps, command, expected in ((review_steps, "review", "${{ steps.website-consumer.outputs.token }}"),
                                           (final_steps, "finalize", "${{ github.token }}")):
             step = next(step for step in steps.values()
