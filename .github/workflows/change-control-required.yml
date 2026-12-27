@@ -190,6 +190,7 @@ jobs:
             shared-assets-lit
           permission-issues: read
           permission-pull-requests: read
+          permission-contents: read
       - name: Probe fixed Website edit-history access without acceptance
         if: >-
           github.repository_id == '1182126063' && github.event.pull_request.number == 691 &&
@@ -394,6 +395,7 @@ jobs:
             shared-assets-lit
           permission-issues: read
           permission-pull-requests: read
+          permission-contents: read
       - name: Probe fixed Website edit-history access without acceptance
         if: >-
           github.repository_id == '1182126063' && github.event.pull_request.number == 691 &&
