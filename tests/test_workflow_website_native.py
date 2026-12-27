@@ -15,6 +15,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import workflow_control as control
+import workflow_website_runtime as runtime
 import workflow_website_transition as website
 from test_workflow_website_transition import API, subject
 
@@ -36,7 +37,7 @@ def native_result():
 
 class PrivateRuntime(unittest.TestCase):
     def setUp(self):
-        consumer = mock.patch.dict(os.environ, {"WEBSITE_CONSUMER_READ_TOKEN": "read-only-consumer-fixture"})
+        consumer = mock.patch.dict(os.environ, {"WEBSITE_CONSUMER_READ_TOKEN": "read-only-consumer-fixture", "WEBSITE_HISTORY_READ_TOKEN": "history-fixture"})
         consumer.start()
         self.addCleanup(consumer.stop)
 
@@ -61,7 +62,7 @@ class PrivateRuntime(unittest.TestCase):
         result = subprocess.CompletedProcess([], 0, json.dumps(native_result()).encode(), b"")
         with (mock.patch.object(website, "descriptor", return_value=descriptor()),
               mock.patch.object(website.SourceRead, "file", return_value=raw) as reader,
-              mock.patch.object(website.subprocess, "run", return_value=result) as run):
+              mock.patch.object(runtime, "run_private", return_value=result) as run):
             proof = website.evidence(API(), website.REPOSITORY, subject(), additional_quality=True)
         self.assertEqual(reader.call_count, 4)
         self.assertEqual({call.args[1] for call in reader.call_args_list}, website.RUNTIME_FILES)
@@ -100,6 +101,8 @@ class PrivateRuntime(unittest.TestCase):
             shim.write_text("#!" + sys.executable + "\n" +
                             "import json, os, sys\n"
                             "args = sys.argv[1:]\n"
+                            "if args[0] == 'rm': sys.exit(0)\n"
+                            "with open(args[args.index('--cidfile') + 1], 'w') as stream: stream.write('a'*64)\n"
                             "forwarded = {}\n"
                             "for i, arg in enumerate(args):\n"
                             "    if arg == '--env':\n"
@@ -109,8 +112,8 @@ class PrivateRuntime(unittest.TestCase):
                             "    json.dump({'args': args, 'forwarded': forwarded, 'credentials': "
                             "{key: os.environ.get(key) for key in "
                             "['GH_TOKEN', 'GITHUB_TOKEN', 'WEBSITE_SOURCE_READ_TOKEN', "
-                            "'WEBSITE_CONSUMER_READ_TOKEN']}}, stream)\n"
-                            "print(" + repr(json.dumps(native_result())) + ")\n")
+                            "'WEBSITE_CONSUMER_READ_TOKEN', 'WEBSITE_HISTORY_READ_TOKEN']}}, stream)\n"
+                            "print(" + repr(json.dumps({"kind": "proof", "data": native_result()})) + ")\n")
             shim.chmod(0o700)
             with (mock.patch.dict(os.environ, {"PATH": str(directory) + os.pathsep + os.environ["PATH"],
                                                "GH_TOKEN": "funding-fixture", "GITHUB_TOKEN": "alternative-fixture",
@@ -124,7 +127,7 @@ class PrivateRuntime(unittest.TestCase):
                                                      "GH_CONFIG_DIR": "/tmp/gh", "PYTHONDONTWRITEBYTECODE": "1"})
             self.assertEqual(observed["credentials"], {"GH_TOKEN": "read-only-consumer-fixture",
                                                        "GITHUB_TOKEN": None, "WEBSITE_SOURCE_READ_TOKEN": None,
-                                                       "WEBSITE_CONSUMER_READ_TOKEN": None})
+                                                       "WEBSITE_CONSUMER_READ_TOKEN": None, "WEBSITE_HISTORY_READ_TOKEN": None})
             for token in ("funding-fixture", "alternative-fixture", "source-fixture", "read-only-consumer-fixture"):
                 self.assertNotIn(token, " ".join(observed["args"]))
             self.assertEqual(proof["runtime_revision"], "a" * 40)
@@ -155,6 +158,11 @@ class PrivateRuntime(unittest.TestCase):
                              {"client-id": source["with"]["client-id"], "private-key": source["with"]["private-key"],
                               "owner": "ltn-it", "repositories": "shared-assets-lit", "permission-contents": "read"})
         self.assertNotIn("website-consumer", final_steps)
+        for steps in (review_steps, final_steps):
+            history = steps["website-history"]
+            self.assertEqual(history["with"]["repositories"].split(), ["website", "shared-assets-lit"])
+            self.assertEqual({key: value for key, value in history["with"].items() if key.startswith("permission-")},
+                             {"permission-issues": "read", "permission-pull-requests": "read"})
         for steps, command, expected in ((review_steps, "review", "${{ steps.website-consumer.outputs.token }}"),
                                           (final_steps, "finalize", "${{ github.token }}")):
             step = next(step for step in steps.values()
@@ -169,7 +177,7 @@ class PrivateRuntime(unittest.TestCase):
             self.assertLess(list(steps.values()).index(preflight), list(steps.values()).index(step))
         review_order = review["steps"]
         consumer_index = review_order.index(consumer)
-        self.assertEqual(review_order[consumer_index + 1]["run"],
+        self.assertEqual(review_order[consumer_index + 2]["run"],
                          "python3 -B scripts/workflow_control.py website-history-access")
 
     def test_substituted_source_never_executes(self):
@@ -188,10 +196,15 @@ class PrivateRuntime(unittest.TestCase):
             with (self.subTest(status=result.returncode),
                   mock.patch.object(website, "descriptor", return_value=descriptor()),
                   mock.patch.object(website.SourceRead, "file", return_value=raw),
-                  mock.patch.object(website.subprocess, "run", return_value=result),
+                  mock.patch.object(runtime, "run_private", return_value=result),
+                  mock.patch("builtins.print") as emitted,
                   self.assertRaises(control.ControlError) as raised):
                 website.evidence(API(), website.REPOSITORY, subject(), additional_quality=True)
             self.assertNotIn("PRIVATE_DIAGNOSTIC", str(raised.exception))
+            if result.returncode:
+                emitted.assert_called_once()
+                self.assertEqual(json.loads(emitted.call_args.args[0])["kind"], "website-private-worker-failure/v1")
+                self.assertNotIn("PRIVATE_DIAGNOSTIC", emitted.call_args.args[0])
 
     def test_source_token_transport_is_read_only_and_four_files_only(self):
         reader = website.SourceRead()
@@ -749,3 +762,135 @@ class PilotReadinessAndMetadata(unittest.TestCase):
         website.wait_quality(self.api, "ltn-it/other", self.pull, self.config,
                              clock=lambda: (_ for _ in ()).throw(AssertionError("outside scope")))
         self.api.pages.assert_not_called()
+
+
+class LiveHistoryRelay(unittest.TestCase):
+    def child(self, source, reader, *, timeout=2):
+        with tempfile.TemporaryDirectory() as temporary:
+            cidfile = Path(temporary) / "worker.cid"
+            return runtime.run_private([sys.executable, "-I", "-B", "-c", source],
+                                       {"PATH": os.environ["PATH"], "GH_TOKEN": "site-read-only"},
+                                       cidfile, reader=reader, timeout=timeout)
+
+    def test_real_child_requests_are_fresh_and_never_receive_parent_bearer(self):
+        source = ("import sys,json,os;sys.path.insert(0," + repr(str(Path(runtime.__file__).parent)) + ");"
+                  "from workflow_website_runtime import HistoryClient,canonical;h=HistoryClient();"
+                  "a=json.loads(h.request('timeline-rest',page=1));"
+                  "b=json.loads(h.request('timeline-rest',page=1));"
+                  "assert 'WEBSITE_HISTORY_READ_TOKEN' not in os.environ;"
+                  "sys.stdout.buffer.write(canonical({'kind':'proof','data':{'fresh':a!=b}})+b'\\n')")
+        reads = []
+        def read(request, deadline):
+            self.assertGreater(deadline, runtime.time.monotonic())
+            reads.append(request)
+            return {"revision": len(reads)}
+        result = self.child(source, read)
+        self.assertEqual(json.loads(result.stdout), {"fresh": True})
+        self.assertEqual([row["id"] for row in reads], [1, 2])
+
+    def test_collect_routes_every_history_reread_and_keeps_other_reads_on_consumer(self):
+        api, history, namespace = mock.Mock(), mock.Mock(), mock.Mock()
+        api.call.return_value = {"ordinary": True}
+        history.request.return_value = b"{}"
+        def kernel(read, graphql, metadata, **options):
+            for _ in range(2):
+                self.assertEqual(read("issues/691/timeline?per_page=100&page=1"), b"{}")
+                for query in runtime.QUERIES.values():
+                    self.assertEqual(graphql(query, {"owner": "ltn-it", "name": "website", "number": 691, "after": None}), b"{}")
+            self.assertEqual(json.loads(read("pulls/691")), {"ordinary": True})
+            with self.assertRaises(control.ControlError):
+                graphql("mutation{}", {})
+            return {"accepted": True}
+        with mock.patch.object(runtime, "API", return_value=api), mock.patch.object(runtime.runpy, "run_path",
+                return_value={"ns": namespace, "collect": kernel}):
+            self.assertEqual(runtime.collect(Path("/trusted"), website.REPOSITORY, 691,
+                                            additional_quality=True, history=history), {"accepted": True})
+        self.assertEqual(history.request.call_count, 6)
+        api.call.assert_called_once_with("repos/ltn-it/website/pulls/691")
+
+    def test_client_rejects_bad_reply_ids_eof_and_shapes(self):
+        for reply in (b"", b"{}\n", b'{"kind":"history-reply","id":true,"data":{}}\n',
+                      b'{"kind":"history-reply","id":2,"data":{}}\n'):
+            with self.subTest(reply=reply), self.assertRaises(control.ControlError):
+                runtime.HistoryClient(io.BytesIO(reply), io.BytesIO()).request("timeline-rest", page=1)
+
+    def test_parent_provider_constructs_only_fixed_queries_with_history_credential(self):
+        with (mock.patch.dict(os.environ, {"WEBSITE_HISTORY_READ_TOKEN": "history-only", "GH_TOKEN": "funding-secret",
+                                          "WEBSITE_SOURCE_READ_TOKEN": "source-secret", "GITHUB_TOKEN": "other-secret"}),
+              mock.patch.object(runtime.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b"{}", b"")) as run):
+            for operation, argument in (("timeline-rest", {"page": 1}), ("timeline-graphql", {"cursor": None}),
+                                        ("edits-graphql", {"cursor": "cursor"})):
+                request = {"kind": "history", "id": 1, "operation": operation, **argument}
+                self.assertEqual(runtime.history_response(request, runtime.time.monotonic() + 10), {})
+                env = run.call_args.kwargs["env"]
+                self.assertEqual(env["GH_TOKEN"], "history-only")
+                self.assertNotIn("funding-secret", str(run.call_args))
+                self.assertNotIn("source-secret", str(run.call_args))
+                self.assertNotIn("other-secret", str(run.call_args))
+            count = run.call_count
+            for operation in ("arbitrary", "mutation", "repos/ltn-it/shared-assets-lit/pulls/2731"):
+                with self.assertRaises(control.ControlError):
+                    runtime.history_response({"kind": "history", "id": 1, "operation": operation}, runtime.time.monotonic()+10)
+            self.assertEqual(run.call_count, count)
+
+    def test_malformed_eof_order_size_and_unknown_operation_fail_closed(self):
+        messages = ["", "not-json", json.dumps({"kind": "history", "id": 2, "operation": "timeline-rest", "page": 1}),
+                    json.dumps({"kind": "history", "id": 1, "operation": "arbitrary"}),
+                    json.dumps({"kind": "proof", "data": {}, "extra": True}),
+                    json.dumps({"kind": "proof", "data": {"large": "x"*100001}}),
+                    json.dumps({"kind": "proof", "data": {}})+"\n"+json.dumps({"kind": "proof", "data": {}})]
+        for message in messages:
+            with self.subTest(message=message[:70]), self.assertRaises((control.ControlError, ValueError)):
+                self.child("print(" + repr(message) + ")", runtime.history_response)
+        with self.assertRaises(control.ControlError):
+            self.child("import sys;sys.stdout.write('{')", runtime.history_response)
+
+    def test_timeout_terminates_only_the_process_owned_by_the_relay(self):
+        foreign = subprocess.Popen([sys.executable, "-c", "import time;time.sleep(10)"])
+        try:
+            with self.assertRaises(control.ControlError):
+                self.child("import time;time.sleep(10)", mock.Mock(), timeout=0.3)
+            self.assertIsNone(foreign.poll())
+        finally:
+            foreign.kill()
+            foreign.wait(timeout=2)
+
+    def test_failure_retains_only_bounded_stderr_and_allowlisted_frames(self):
+        source = ("import sys;sys.stderr.write('SECRET'*10000+'\\n  File \\\"/private/scripts/website691_continuation.py\\\", line 117, in baseline\\nAuditError: PRIVATE_BODY\\n');sys.exit(1)")
+        result = self.child(source, mock.Mock())
+        self.assertEqual(result.returncode, 1)
+        self.assertLessEqual(len(result.stderr), 16384)
+        summary = runtime.failure_summary(result)
+        self.assertEqual(summary["exception"], "AuditError")
+        self.assertEqual(summary["frames"], [{"file": "website691_continuation.py", "line": 117}])
+        self.assertNotIn("SECRET", json.dumps(summary))
+        self.assertNotIn("PRIVATE_BODY", json.dumps(summary))
+
+    def test_transform_can_change_only_two_mount_source_paths(self):
+        command = ["docker", "run", "--cidfile", "/parent/worker.cid", "--mount",
+                   "type=bind,src=/job/private,dst=/private,readonly", "--mount",
+                   "type=bind,src=/job/root/scripts,dst=/common/scripts,readonly", "--env", "GH_TOKEN"]
+        valid = list(command)
+        valid[5] = "type=bind,src=/host/private,dst=/private,readonly"
+        self.assertEqual(runtime.transformed_command(command, lambda _: valid), valid)
+        for index, value in ((3, "/daemon/worker.cid"), (1, "rm"), (9, "WEBSITE_HISTORY_READ_TOKEN"),
+                             (5, "type=bind,src=/var/run/docker.sock,dst=/other,readonly")):
+            altered = list(command)
+            altered[index] = value
+            with self.subTest(index=index), self.assertRaises(control.ControlError):
+                runtime.transformed_command(command, lambda _command, changed=altered: changed)
+
+    def test_cleanup_uses_only_valid_own_cidfile(self):
+        process = mock.Mock()
+        process.poll.return_value = None
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary)/"own.cid"
+            path.write_text("a"*64)
+            with mock.patch.object(runtime.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as remove:
+                runtime._cleanup(process, path, {}, runtime.time.monotonic()+2)
+                self.assertEqual(remove.call_args.args[0], ["docker", "rm", "--force", "a"*64])
+            process.kill.assert_called_once()
+            path.write_text("foreign-name")
+            with mock.patch.object(runtime.subprocess, "run") as remove, self.assertRaises(control.ControlError):
+                runtime._cleanup(process, path, {}, runtime.time.monotonic()+2)
+            remove.assert_not_called()

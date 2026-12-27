@@ -159,7 +159,7 @@ def consumer_environment():
     token = os.environ.get("WEBSITE_CONSUMER_READ_TOKEN")
     require(bool(token), "website-consumer-read-token-missing")
     environment = dict(os.environ, GH_TOKEN=token)
-    for name in ("GITHUB_TOKEN", "WEBSITE_SOURCE_READ_TOKEN", "WEBSITE_CONSUMER_READ_TOKEN"):
+    for name in ("GITHUB_TOKEN", "WEBSITE_SOURCE_READ_TOKEN", "WEBSITE_CONSUMER_READ_TOKEN", "WEBSITE_HISTORY_READ_TOKEN"):
         environment.pop(name, None)
     return environment
 
@@ -221,10 +221,11 @@ def preflight_edit_history():
     print("Fixed Website edit-history field readable; no acceptance or proof generated.")
 
 
-def evidence(api, repo, pull, *, additional_quality):
+def evidence(api, repo, pull, *, additional_quality, command_transform=None):
     if not initial_subject(repo, pull.get("base", {}).get("sha"), pull):
         return None
     environment = consumer_environment()
+    require(bool(os.environ.get("WEBSITE_HISTORY_READ_TOKEN")), "website-history-read-token-missing")
     policy(api, repo, BASE, None, pull)
     value = descriptor()
     source = value["runtime"]
@@ -238,21 +239,33 @@ def evidence(api, repo, pull, *, additional_quality):
                     "website-private-source-bytes")
             (directory / path).write_bytes(raw)
         root = Path(__file__).resolve().parents[1]
-        command = ["docker", "run", "--rm", "--read-only", "--network=bridge", "--cap-drop=ALL",
+        cidfile = directory / "worker.cid"
+        command = ["docker", "run", "-i", "--cidfile", str(cidfile), "--rm", "--read-only", "--network=bridge", "--cap-drop=ALL",
                    "--security-opt=no-new-privileges", "--cpus=2", "--memory=768m", "--pids-limit=64",
                    "--user", f"{os.getuid()}:{os.getgid()}", "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777",
                    "--env", "GH_TOKEN", "--env", "GH_CONFIG_DIR=/tmp/gh", "--env", "PYTHONDONTWRITEBYTECODE=1",
                    "--mount", f"type=bind,src={directory},dst=/private,readonly",
                    "--mount", f"type=bind,src={root}/scripts,dst=/common/scripts,readonly",
                    "--entrypoint", "python3", IMAGE, "-I", "-B", "/common/scripts/workflow_website_runtime.py",
-                   "--runtime", "/private", "--repository", REPOSITORY, "--number", "691"]
+                   "--runtime", "/private", "--repository", REPOSITORY, "--number", "691", "--history-relay"]
         if additional_quality:
             command.append("--additional-quality")
         # The provider issues this bearer with read-only Website permissions.
         # Never inherit the host funding/source bearers into this process boundary.
-        result = subprocess.run(command, env=environment, capture_output=True, timeout=600, check=False)
-        require(result.returncode == 0 and 0 < len(result.stdout) <= 100_000,
-                "website-private-native-continuation-unavailable")
+        from workflow_website_runtime import (
+            failure_summary,
+            run_private,
+            transformed_command,
+        )
+        try:
+            result = run_private(transformed_command(command, command_transform), environment, cidfile)
+        except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+            raise ControlError("website-private-native-continuation-unavailable") from None
+        if result.returncode != 0 or not 0 < len(result.stdout) <= 100_000:
+            error = ControlError("website-private-native-continuation-unavailable")
+            error.private_diagnostic = failure_summary(result)
+            print(json.dumps(error.private_diagnostic, sort_keys=True), flush=True)
+            raise error
         try:
             proof = json.loads(result.stdout)
         except ValueError as error:
