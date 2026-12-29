@@ -221,9 +221,13 @@ def preflight_edit_history():
     print("Fixed Website edit-history field readable; no acceptance or proof generated.")
 
 
-def evidence(api, repo, pull, *, additional_quality, command_transform=None):
+def evidence(api, repo, pull, *, additional_quality, command_transform=None,
+             delivery_failure_plan=False):
+    """Read the pinned private result; a failure plan never grants acceptance."""
     if not initial_subject(repo, pull.get("base", {}).get("sha"), pull):
         return None
+    require(type(delivery_failure_plan) is bool and (not delivery_failure_plan or additional_quality is False),
+            "website-failure-plan-mode")
     environment = consumer_environment()
     require(bool(os.environ.get("WEBSITE_HISTORY_READ_TOKEN")), "website-history-read-token-missing")
     policy(api, repo, BASE, None, pull)
@@ -250,6 +254,8 @@ def evidence(api, repo, pull, *, additional_quality, command_transform=None):
                    "--runtime", "/private", "--repository", REPOSITORY, "--number", "691", "--history-relay"]
         if additional_quality:
             command.append("--additional-quality")
+        elif delivery_failure_plan:
+            command.append("--delivery-failure-plan")
         # The provider issues this bearer with read-only Website permissions.
         # Never inherit the host funding/source bearers into this process boundary.
         from workflow_website_runtime import (
@@ -270,10 +276,23 @@ def evidence(api, repo, pull, *, additional_quality, command_transform=None):
             proof = json.loads(result.stdout)
         except ValueError as error:
             raise ControlError("website-private-native-result-malformed") from error
-    require(proof.get("version") == 1 and proof.get("kind") == "website691-native-continuation"
+    kind = "website691-product-quality-resume-plan" if delivery_failure_plan else "website691-native-continuation"
+    require(proof.get("version") == 1 and proof.get("kind") == kind
             and proof.get("repository_id") == REPOSITORY_ID and proof.get("base") == BASE
             and proof.get("head") == HEAD and proof.get("review_id") == REVIEW,
             "website-private-native-result-subject")
+    if delivery_failure_plan:
+        previous = proof.get("prior_continuation")
+        require(type(proof.get("version")) is int
+                and proof.get("authorizes_native_execution") is False
+                and proof.get("quality_accepted") is False
+                and type(previous) is dict
+                and type(previous.get("version")) is int
+                and all(previous.get(key) == value for key, value in {
+                    "version": 1, "kind": "website691-native-continuation", "repository_id": REPOSITORY_ID,
+                    "base": BASE, "head": HEAD, "review_id": REVIEW}.items())
+                and type(proof.get("delivery_failure")) is dict and proof["delivery_failure"],
+                "website-failure-plan-not-acceptance")
     return {**proof, "runtime_revision": source["revision"], "runtime_files": source["files"]}
 
 
