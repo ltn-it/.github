@@ -35,6 +35,13 @@ def native_result():
             "base": website.BASE, "head": website.HEAD, "review_id": website.REVIEW}
 
 
+def failure_plan_result():
+    return {**native_result(), "kind": "website691-product-quality-resume-plan",
+            "authorizes_native_execution": False, "quality_accepted": False,
+            "prior_continuation": native_result(),
+            "delivery_failure": {"synthetic": True, "conclusion": "failure"}}
+
+
 class PrivateRuntime(unittest.TestCase):
     def setUp(self):
         consumer = mock.patch.dict(os.environ, {"WEBSITE_CONSUMER_READ_TOKEN": "read-only-consumer-fixture", "WEBSITE_HISTORY_READ_TOKEN": "history-fixture"})
@@ -241,6 +248,201 @@ class PrivateRuntime(unittest.TestCase):
         with mock.patch.object(website, "evidence", side_effect=AssertionError("must reuse actual signal")):
             result = website.attach_evidence(API(), website.REPOSITORY, subject(), review, initial_proof=native_result())
             self.assertEqual(result["website691_continuation"], native_result())
+
+
+class ProductFailurePlan(unittest.TestCase):
+    def evidence(self, value, **options):
+        raw = b"trusted test fixture; never a deployed runtime\n"
+        result = subprocess.CompletedProcess([], 0, json.dumps(value).encode(), b"")
+        with (mock.patch.dict(os.environ, {"WEBSITE_CONSUMER_READ_TOKEN": "consumer-fixture",
+                                           "WEBSITE_HISTORY_READ_TOKEN": "history-fixture"}),
+              mock.patch.object(website, "descriptor", return_value=descriptor()),
+              mock.patch.object(website.SourceRead, "file", return_value=raw),
+              mock.patch.object(runtime, "run_private", return_value=result) as worker):
+            proof = website.evidence(API(), website.REPOSITORY, subject(), **options)
+        return proof, worker.call_args
+
+    def test_explicit_plan_keeps_transport_and_cannot_claim_quality_or_effect(self):
+        proof, call = self.evidence(failure_plan_result(), additional_quality=False,
+                                    delivery_failure_plan=True)
+        self.assertEqual(proof["kind"], "website691-product-quality-resume-plan")
+        self.assertIs(proof["authorizes_native_execution"], False)
+        self.assertIs(proof["quality_accepted"], False)
+        self.assertEqual(call.args[0][-2:], ["--history-relay", "--delivery-failure-plan"])
+        self.assertNotIn("--additional-quality", call.args[0])
+        self.assertEqual(sum(value == "--mount" for value in call.args[0]), 2)
+        self.assertEqual(call.args[1]["GH_TOKEN"], "consumer-fixture")
+        self.assertNotIn("WEBSITE_HISTORY_READ_TOKEN", call.args[1])
+
+    def test_normal_acceptance_and_plan_outputs_are_not_interchangeable(self):
+        for value, options in ((failure_plan_result(), {"additional_quality": False}),
+                               (failure_plan_result(), {"additional_quality": True}),
+                               (native_result(), {"additional_quality": False,
+                                                  "delivery_failure_plan": True})):
+            with self.subTest(options=options), self.assertRaises(control.ControlError):
+                self.evidence(value, **options)
+
+    def test_plan_rejects_missing_or_changed_original_subject_and_authority_flags(self):
+        mutations = (lambda value: value.update(authorizes_native_execution=True),
+                     lambda value: value.update(quality_accepted=True),
+                     lambda value: value.pop("authorizes_native_execution"),
+                     lambda value: value.update(version=True),
+                     lambda value: value.update(prior_continuation={}),
+                     lambda value: value["prior_continuation"].update(version=True),
+                     lambda value: value["prior_continuation"].update(head="b" * 40),
+                     lambda value: value["prior_continuation"].update(review_id=18),
+                     lambda value: value.update(delivery_failure={}))
+        for change in mutations:
+            value = failure_plan_result()
+            change(value)
+            with self.subTest(change=change), self.assertRaises(control.ControlError):
+                self.evidence(value, additional_quality=False, delivery_failure_plan=True)
+
+    def test_numeric_subject_identity_requires_exact_integers_at_each_boundary(self):
+        cases = (("normal", False, False), ("additional-quality", True, False),
+                 ("plan", False, True), ("prior-continuation", False, True))
+        for boundary, additional, plan in cases:
+            value = failure_plan_result() if plan else native_result()
+            proof, _ = self.evidence(value, additional_quality=additional,
+                                    delivery_failure_plan=plan)
+            target = proof["prior_continuation"] if boundary == "prior-continuation" else proof
+            for key in ("version", "repository_id", "review_id"):
+                self.assertIs(type(target[key]), int)
+                for wrong in (float(target[key]), True, False, str(target[key]), None, [], {}):
+                    changed = copy.deepcopy(value)
+                    subject = changed["prior_continuation"] if boundary == "prior-continuation" else changed
+                    subject[key] = wrong
+                    with (self.subTest(boundary=boundary, field=key, wrong=wrong),
+                          self.assertRaises(control.ControlError)):
+                        self.evidence(changed, additional_quality=additional,
+                                      delivery_failure_plan=plan)
+
+    def test_conflicting_or_untyped_modes_never_load_or_start_private_source(self):
+        for additional, plan in ((True, True), (None, True), (0, True), (False, "true"), (False, 1)):
+            with (self.subTest(additional=additional, plan=plan),
+                  mock.patch.object(website, "descriptor") as source,
+                  mock.patch.object(runtime, "run_private") as worker,
+                  self.assertRaisesRegex(control.ControlError, "failure-plan-mode")):
+                website.evidence(API(), website.REPOSITORY, subject(), additional_quality=additional,
+                                 delivery_failure_plan=plan)
+            source.assert_not_called()
+            worker.assert_not_called()
+            with (mock.patch.object(runtime.runpy, "run_path") as loader,
+                  self.assertRaisesRegex(control.ControlError, "failure-plan-mode")):
+                runtime.collect(Path("/unused"), website.REPOSITORY, 691,
+                                additional_quality=additional, delivery_failure_plan=plan,
+                                history=mock.Mock())
+            loader.assert_not_called()
+
+    def test_isolated_worker_entry_routes_fixed_plan_and_live_history_without_api_scope_expansion(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            # Synthetic data-only collector: this tests the actual isolated
+            # entry and relay, not Source validation or a native acceptance.
+            (scripts / "website691_continuation.py").write_text(
+                "import json\nfrom types import SimpleNamespace\n"
+                "ns=SimpleNamespace(module=lambda name:SimpleNamespace(bootstrap_metadata=lambda n:{}))\n"
+                "def collect(*args,**kwargs):raise AssertionError('ordinary collector selected')\n"
+                "def collect_delivery_failure_plan(read,graphql,metadata,*,cutoff):\n"
+                " assert cutoff and metadata(691)=={}\n"
+                " first=json.loads(read('issues/691/timeline?per_page=100&page=1'))\n"
+                " second=json.loads(read('issues/691/timeline?per_page=100&page=1'))\n"
+                " return {'synthetic':True,'kind':'website691-product-quality-resume-plan','fresh':first!=second}\n")
+            command = [sys.executable, "-I", "-B", runtime.__file__, "--runtime", str(root),
+                       "--repository", website.REPOSITORY, "--number", "691", "--history-relay",
+                       "--delivery-failure-plan"]
+            reads = []
+
+            def read(request, deadline):
+                self.assertGreater(deadline, runtime.time.monotonic())
+                self.assertEqual(request["operation"], "timeline-rest")
+                self.assertEqual(request["page"], 1)
+                reads.append(request)
+                return {"sequence": len(reads)}
+
+            result = runtime.run_private(command, {"PATH": os.environ["PATH"]}, root / "worker.cid",
+                                         reader=read, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), {
+                "synthetic": True, "kind": "website691-product-quality-resume-plan", "fresh": True})
+            self.assertEqual([row["id"] for row in reads], [1, 2])
+            rejected = subprocess.run([*command, "--additional-quality"], capture_output=True,
+                                      timeout=5, check=False)
+            self.assertEqual(rejected.returncode, 2)
+            self.assertIn(b"not allowed with argument", rejected.stderr)
+
+    def test_delivery_log_contract_requires_previously_observed_exact_native_scope(self):
+        payload = b"synthetic log data\n" * 20000
+        self.assertGreater(len(payload), control.MAX_OPERATION_BYTES)
+        for observed, wrong, mutate_alias, attempt in (
+                (True, False, False, 1), (True, False, False, 2),
+                (False, False, False, 1), (True, True, False, 1),
+                (True, True, True, 1), (True, False, False, 3)):
+            row = {"id": 9000, "run_id": 421 if wrong else 420, "run_attempt": attempt,
+                   "head_sha": "a" * 40, "status": "completed",
+                   "workflow_name": "Website delivery",
+                   "name": "delivery / full quality and immutable artifact",
+                   "run_url": "https://api.github.com/repos/ltn-it/website/actions/runs/420",
+                   "check_run_url": "https://api.github.com/repos/ltn-it/website/check-runs/9100"}
+            api = control.API()
+            api.call = mock.Mock(return_value=row)
+
+            def probe(read, *args, observed=observed, mutate_alias=mutate_alias, row=row, **kwargs):
+                if observed:
+                    read("actions/jobs/9000")
+                    if mutate_alias:
+                        row["run_id"] = 420
+                return {"bytes": len(read("actions/jobs/9000/logs"))}
+
+            def download(command, *, stdout, **kwargs):
+                self.assertEqual(command[-1], "repos/ltn-it/website/actions/jobs/9000/logs")
+                stdout.write(payload)
+                return subprocess.CompletedProcess(command, 0, b"", b"")
+
+            kernel = {"collect": probe, "ns": mock.Mock(), "HEAD": "a" * 40, "DELIVERY_RESUME_RUN": 420}
+            with (self.subTest(observed=observed, wrong=wrong, alias=mutate_alias, attempt=attempt),
+                  mock.patch.object(runtime, "API", return_value=api),
+                  mock.patch.object(runtime.runpy, "run_path", return_value=kernel),
+                  mock.patch.object(runtime.subprocess, "run", side_effect=download)):
+                if observed and not wrong and attempt in {1, 2}:
+                    self.assertEqual(runtime.collect(Path("/trusted"), website.REPOSITORY, 691,
+                                                    additional_quality=False, history=mock.Mock()),
+                                     {"bytes": len(payload)})
+                else:
+                    with self.assertRaisesRegex(control.ControlError, "native-log-size"):
+                        runtime.collect(Path("/trusted"), website.REPOSITORY, 691,
+                                        additional_quality=False, history=mock.Mock())
+        self.assertEqual(control.MAX_OPERATION_BYTES, 262144)
+
+    def test_delivery_log_scope_and_resource_ceiling_remain_bounded(self):
+        row = {"id": 9000, "run_id": 420, "run_attempt": 2, "head_sha": "a" * 40,
+               "status": "completed", "workflow_name": "Website delivery",
+               "name": "delivery / full quality and immutable artifact",
+               "run_url": "https://api.github.com/repos/ltn-it/website/actions/runs/420",
+               "check_run_url": "https://api.github.com/repos/ltn-it/website/check-runs/9100"}
+        kernel = {"DELIVERY_RESUME_RUN": 420, "HEAD": "a" * 40}
+        self.assertTrue(runtime.delivery_log_scope(row, website.REPOSITORY, 9000, kernel))
+        for key, value in (("id", True), ("run_id", 421), ("run_attempt", True),
+                           ("head_sha", "b" * 40), ("status", "in_progress"),
+                           ("name", "other job"), ("workflow_name", "other workflow"),
+                           ("run_url", "https://example.invalid"),
+                           ("check_run_url", "https://example.invalid")):
+            with self.subTest(field=key):
+                self.assertFalse(runtime.delivery_log_scope({**row, key: value}, website.REPOSITORY, 9000, kernel))
+        self.assertFalse(runtime.delivery_log_scope(row, "ltn-it/other", 9000, kernel))
+        self.assertFalse(runtime.delivery_log_scope(row, website.REPOSITORY, 9000, {**kernel, "DELIVERY_RESUME_RUN": True}))
+        for size in (runtime.DELIVERY_LOG_MAX, runtime.DELIVERY_LOG_MAX + 1):
+            def download(command, *, stdout, size=size, **kwargs):
+                stdout.write(b"x" * size)
+                return subprocess.CompletedProcess(command, 0, b"", b"")
+            with self.subTest(size=size), mock.patch.object(runtime.subprocess, "run", side_effect=download):
+                if size == runtime.DELIVERY_LOG_MAX:
+                    self.assertEqual(len(runtime.delivery_job_log(website.REPOSITORY, 9000)), size)
+                else:
+                    with self.assertRaisesRegex(control.ControlError, "website-delivery-log-size"):
+                        runtime.delivery_job_log(website.REPOSITORY, 9000)
 
 
 class HistoryAccess(unittest.TestCase):

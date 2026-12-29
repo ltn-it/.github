@@ -1,6 +1,7 @@
 """Pinned private consumer and fixed, live Parent-only history relay."""
 
 import argparse
+import copy
 import hashlib
 import json
 import os
@@ -9,6 +10,7 @@ import runpy
 import selectors
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,6 +33,39 @@ REQUEST_MAX = 8192
 RESPONSE_MAX = 4_000_000
 TOTAL_MAX = 64_000_000
 REQUESTS_MAX = 256
+DELIVERY_LOG_MAX = 2_000_000
+
+
+def delivery_log_scope(row, repository, job, kernel):
+    """Use a previously read native job, never a caller's log-size override."""
+    run, head = kernel.get("DELIVERY_RESUME_RUN"), kernel.get("HEAD")
+    return (repository == "ltn-it/website" and type(run) is int and run > 0
+            and type(head) is str and re.fullmatch(r"[0-9a-f]{40}", head) is not None
+            and type(row) is dict and type(row.get("id")) is int and row["id"] == job
+            and type(row.get("run_id")) is int and row["run_id"] == run
+            and type(row.get("run_attempt")) is int and row["run_attempt"] in {1, 2}
+            and row.get("head_sha") == head and row.get("status") == "completed"
+            and row.get("name") == "delivery / full quality and immutable artifact"
+            and row.get("workflow_name") == "Website delivery"
+            and row.get("run_url") == f"https://api.github.com/repos/{repository}/actions/runs/{run}"
+            and type(row.get("check_run_url")) is str and re.fullmatch(
+                r"https://api\.github\.com/repos/ltn-it/website/check-runs/[1-9][0-9]*",
+                row["check_run_url"]) is not None)
+
+
+def delivery_job_log(repository, job):
+    """The Source delivery-log contract is 2 MB; general operation limits stay unchanged."""
+    require(repository == "ltn-it/website" and type(job) is int and job > 0,
+            "website-delivery-log-locator")
+    with tempfile.TemporaryFile() as stream:
+        result = subprocess.run(["gh", "api", "--allow-escape-sequences",
+                                 f"repos/{repository}/actions/jobs/{job}/logs"],
+                                stdout=stream, stderr=subprocess.PIPE, timeout=60, check=False)
+        require(result.returncode == 0, "website-delivery-log-unavailable")
+        stream.seek(0)
+        payload = stream.read(DELIVERY_LOG_MAX + 1)
+    require(0 < len(payload) <= DELIVERY_LOG_MAX, "website-delivery-log-size")
+    return payload
 
 
 def history_response(request, deadline):
@@ -214,11 +249,16 @@ def run_private(command, environment, cidfile, *, reader=history_response, timeo
                 stream.close()
 
 
-def collect(directory, repository, number, *, additional_quality, history=None):
+def collect(directory, repository, number, *, additional_quality, history=None,
+            delivery_failure_plan=False):
+    """Select only the normal collector or its fixed, non-accepting failure plan."""
     require(repository == "ltn-it/website" and number == 691 and history is not None, "website-history-relay-required")
+    require(type(delivery_failure_plan) is bool and (not delivery_failure_plan or additional_quality is False),
+            "website-failure-plan-mode")
     api = API()
     kernel = runpy.run_path(str(directory / "scripts/website691_continuation.py"))
     prefix = f"repos/{repository}"
+    job_sources = {}
 
     def read(path):
         timeline = re.fullmatch(r"issues/691/timeline\?per_page=100&page=([1-9][0-9]*)", path)
@@ -229,10 +269,17 @@ def collect(directory, repository, number, *, additional_quality, history=None):
         job = re.fullmatch(r"actions/jobs/([1-9][0-9]*)/logs", path)
         archive = re.fullmatch(r"actions/runs/([1-9][0-9]*)/attempts/([1-9][0-9]*)/logs", path)
         if job:
-            return api.native_job_log(repository, int(job[1])).encode()
+            identifier = int(job[1])
+            if delivery_log_scope(job_sources.get(identifier), repository, identifier, kernel):
+                return delivery_job_log(repository, identifier)
+            return api.native_job_log(repository, identifier).encode()
         if archive:
             return api.native_run_log_archive(repository, int(archive[1]), int(archive[2]))
-        return canonical(api.call(prefix + ("/" + path if path else "")))
+        value = api.call(prefix + ("/" + path if path else ""))
+        detail = re.fullmatch(r"actions/jobs/([1-9][0-9]*)", path)
+        if detail:
+            job_sources[int(detail[1])] = copy.deepcopy(value)
+        return canonical(value)
 
     def graphql(query, variables):
         kinds = [kind for kind, expected in QUERIES.items() if query == expected]
@@ -243,6 +290,8 @@ def collect(directory, repository, number, *, additional_quality, history=None):
 
     metadata = kernel["ns"].module("website-native-review").bootstrap_metadata
     cutoff = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    if delivery_failure_plan:
+        return kernel["collect_delivery_failure_plan"](read, graphql, metadata, cutoff=cutoff)
     return kernel["collect"](read, graphql, metadata, cutoff=cutoff, additional_quality=additional_quality)
 
 
@@ -251,12 +300,15 @@ def main():
     parser.add_argument("--runtime", required=True, type=Path)
     parser.add_argument("--repository", required=True)
     parser.add_argument("--number", required=True, type=int)
-    parser.add_argument("--additional-quality", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--additional-quality", action="store_true")
+    mode.add_argument("--delivery-failure-plan", action="store_true")
     parser.add_argument("--history-relay", action="store_true")
     args = parser.parse_args()
     require(args.history_relay, "website-history-relay-required")
     result = collect(args.runtime, args.repository, args.number,
-                     additional_quality=args.additional_quality, history=HistoryClient())
+                     additional_quality=args.additional_quality, history=HistoryClient(),
+                     delivery_failure_plan=args.delivery_failure_plan)
     sys.stdout.buffer.write(canonical({"kind": "proof", "data": result}) + b"\n")
     sys.stdout.buffer.flush()
 
