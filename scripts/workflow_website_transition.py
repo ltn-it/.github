@@ -277,20 +277,19 @@ def evidence(api, repo, pull, *, additional_quality, command_transform=None,
         except ValueError as error:
             raise ControlError("website-private-native-result-malformed") from error
     kind = "website691-product-quality-resume-plan" if delivery_failure_plan else "website691-native-continuation"
-    require(proof.get("version") == 1 and proof.get("kind") == kind
-            and proof.get("repository_id") == REPOSITORY_ID and proof.get("base") == BASE
-            and proof.get("head") == HEAD and proof.get("review_id") == REVIEW,
+    subject = {"version": 1, "kind": kind, "repository_id": REPOSITORY_ID,
+               "base": BASE, "head": HEAD, "review_id": REVIEW}
+    require(type(proof) is dict
+            and all(type(proof.get(key)) is type(value) and proof.get(key) == value
+                    for key, value in subject.items()),
             "website-private-native-result-subject")
     if delivery_failure_plan:
         previous = proof.get("prior_continuation")
-        require(type(proof.get("version")) is int
-                and proof.get("authorizes_native_execution") is False
+        require(proof.get("authorizes_native_execution") is False
                 and proof.get("quality_accepted") is False
                 and type(previous) is dict
-                and type(previous.get("version")) is int
-                and all(previous.get(key) == value for key, value in {
-                    "version": 1, "kind": "website691-native-continuation", "repository_id": REPOSITORY_ID,
-                    "base": BASE, "head": HEAD, "review_id": REVIEW}.items())
+                and all(type(previous.get(key)) is type(value) and previous.get(key) == value
+                        for key, value in {**subject, "kind": "website691-native-continuation"}.items())
                 and type(proof.get("delivery_failure")) is dict and proof["delivery_failure"],
                 "website-failure-plan-not-acceptance")
     return {**proof, "runtime_revision": source["revision"], "runtime_files": source["files"]}

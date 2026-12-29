@@ -298,6 +298,25 @@ class ProductFailurePlan(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(control.ControlError):
                 self.evidence(value, additional_quality=False, delivery_failure_plan=True)
 
+    def test_numeric_subject_identity_requires_exact_integers_at_each_boundary(self):
+        cases = (("normal", False, False), ("additional-quality", True, False),
+                 ("plan", False, True), ("prior-continuation", False, True))
+        for boundary, additional, plan in cases:
+            value = failure_plan_result() if plan else native_result()
+            proof, _ = self.evidence(value, additional_quality=additional,
+                                    delivery_failure_plan=plan)
+            target = proof["prior_continuation"] if boundary == "prior-continuation" else proof
+            for key in ("version", "repository_id", "review_id"):
+                self.assertIs(type(target[key]), int)
+                for wrong in (float(target[key]), True, False, str(target[key]), None, [], {}):
+                    changed = copy.deepcopy(value)
+                    subject = changed["prior_continuation"] if boundary == "prior-continuation" else changed
+                    subject[key] = wrong
+                    with (self.subTest(boundary=boundary, field=key, wrong=wrong),
+                          self.assertRaises(control.ControlError)):
+                        self.evidence(changed, additional_quality=additional,
+                                      delivery_failure_plan=plan)
+
     def test_conflicting_or_untyped_modes_never_load_or_start_private_source(self):
         for additional, plan in ((True, True), (None, True), (0, True), (False, "true"), (False, 1)):
             with (self.subTest(additional=additional, plan=plan),
