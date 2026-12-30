@@ -10,12 +10,12 @@
   },
   "runtime": {
     "repository": "ltn-it/shared-assets-lit",
-    "revision": "ff3ad8b7f86e0b636bb302fe82a286d5bcfda2a9",
+    "revision": "b8d2204a0b5856625db4c40ddede6695ac152efd",
     "files": {
       "scripts/website-main-review.py": "bc08d83d9bdba91fd423b7987cf3b4fa8dc8b3349a1b3c65bd55a71bbd7eb06f",
       "scripts/website-namespace-bootstrap.py": "8843940eb131d8b847e7858634ce6f4242657badf904c17a372a199faf0033bd",
       "scripts/website-native-review.py": "1c52cbf98d94c949600fc14fe094d8b8731853211ad059858f38e3025b220949",
-      "scripts/website691_continuation.py": "81ca61e0927762a5d6a3d414566724ec1908b79873e151b0343042aae5d3ab9b"
+      "scripts/website691_continuation.py": "e7fb22f90689d40ee0fac92073c9f58a15311e3b9db4ac04dc82924ff3568316"
     }
   },
   "normal": {
